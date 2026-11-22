@@ -27,6 +27,7 @@ const EXIT_PLAYBACK: u8 = 5;
     name = "music-player",
     version,
     about = "A Rust CLI to search and play music from a local library or YouTube.",
+    styles = clap::builder::Styles::plain(),
     after_help = "Examples:\n  music-player \"bohemian rhapsody\"\n  music-player search \"kind of blue\"\n  music-player youtube \"lofi hip hop\"\n  music-player --json --source youtube \"blue in green\""
 )]
 struct Cli {
