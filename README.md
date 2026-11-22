@@ -1,6 +1,6 @@
 # music-player
 
-A Rust CLI to search and play music from a local library or YouTube.
+A Rust CLI to search and play music from a local library or YouTube
 
 ## Why this exists
 
