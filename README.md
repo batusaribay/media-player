@@ -1,6 +1,6 @@
 # music-player
 
-A Rust CLI to search and play songs from a local library or YouTube.
+A Rust CLI to search and play music from a local library or YouTube.
 
 ## Why this exists
 
@@ -79,7 +79,7 @@ YouTube search and download need `yt-dlp` on `PATH`. ffmpeg is needed only when 
 **Requirements:** Rust 1.88+ and `git`.
 
 ```bash
-cargo install --path . --locked
+cargo install --git https://github.com/batusaribay/music-player.git --locked
 ```
 
 ## License
