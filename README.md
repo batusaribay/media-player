@@ -54,6 +54,8 @@ music-player --json --source youtube "blue in green"
 
 ## Notes
 
+Running `music-player` with no arguments prints help and exits 0.
+
 Config lives at `~/.config/music-player/config.toml` and is optional:
 
 ```toml

@@ -137,6 +137,15 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Failure> {
+    if cli.command.is_none() && cli.query.is_none() {
+        let mut command = Cli::command();
+        command
+            .print_help()
+            .map_err(|error| contextual(EXIT_USAGE, error.into()))?;
+        println!();
+        return Ok(());
+    }
+
     let reporter = Reporter::new(cli.json);
     let config = Config::load().map_err(|error| contextual(EXIT_USAGE, error))?;
     let volume = cli.volume.unwrap_or(config.playback.volume).clamp(0.0, 2.0);
@@ -173,11 +182,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             youtube_play(&config, &reporter, &query, volume, cli.duration)
         }
         None => {
-            let Some(query) = cli.query else {
-                let mut command = Cli::command();
-                let _ = command.print_help();
-                return Err(Failure::usage("missing query"));
-            };
+            let query = cli.query.expect("query checked before config load");
             play(
                 &config,
                 &reporter,
