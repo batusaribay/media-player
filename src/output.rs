@@ -19,9 +19,21 @@ impl Reporter {
 
     pub fn note(&self, text: &str) {
         if !self.json {
-            eprintln!("{text}");
+            eprintln!("{}", clean_line(text));
         }
     }
+}
+
+pub fn clean_line(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 pub fn format_duration(ms: u64) -> String {
@@ -45,5 +57,10 @@ mod tests {
         assert_eq!(format_duration(0), "0:00");
         assert_eq!(format_duration(201_000), "3:21");
         assert_eq!(format_duration(3_723_000), "1:02:03");
+    }
+
+    #[test]
+    fn removes_terminal_controls_from_single_line_output() {
+        assert_eq!(clean_line("safe\u{1b}[31m\nred"), "safe [31m red");
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
@@ -9,8 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config;
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const AUDIO_EXTENSIONS: [&str; 7] = ["aac", "flac", "m4a", "mp3", "mp4", "ogg", "wav"];
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
@@ -71,7 +73,7 @@ pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
             .modified()
             .ok()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
+            .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
 
         if let Some(hit) = cached.get(&key)
@@ -89,8 +91,8 @@ pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
 
     tracks.sort_by(|a, b| a.path.cmp(&b.path));
 
-    if cached_len != tracks.len() || probed > 0 {
-        write_cache(&cache_path, &tracks).ok();
+    if use_cache && (cached_len != tracks.len() || probed > 0) {
+        write_cache(&cache_path, &tracks)?;
     }
 
     Ok(Scan {
@@ -225,9 +227,17 @@ fn write_cache(path: &Path, tracks: &[Track]) -> Result<()> {
         version: CACHE_VERSION,
         entries: tracks.to_vec(),
     };
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, serde_json::to_vec(&cache)?)?;
-    fs::rename(&temp, path)?;
+    let sequence = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("json.{}-{sequence}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(&cache)?;
+    if let Err(error) = fs::write(&temp, bytes) {
+        fs::remove_file(&temp).ok();
+        return Err(error).with_context(|| format!("failed to write {}", temp.display()));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        fs::remove_file(&temp).ok();
+        return Err(error).with_context(|| format!("failed to replace {}", path.display()));
+    }
     Ok(())
 }
 

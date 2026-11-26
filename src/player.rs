@@ -12,7 +12,7 @@ pub fn play(path: &Path, volume: f32) -> Result<()> {
     let source = rodio::Decoder::try_from(file)
         .with_context(|| format!("failed to decode {}", path.display()))?;
 
-    player.set_volume(volume.clamp(0.0, 2.0));
+    player.set_volume(volume.clamp(0.0, 1.0));
     player.append(source);
     player.sleep_until_end();
     Ok(())

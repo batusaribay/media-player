@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -61,12 +62,27 @@ impl Default for Network {
 impl Config {
     pub fn load() -> Result<Self> {
         let path = config_path();
-        if !path.exists() {
-            return Ok(Self::default());
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.playback.volume.is_finite() || !(0.0..=1.0).contains(&self.playback.volume) {
+            anyhow::bail!("playback.volume must be a finite number from 0.0 to 1.0");
         }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+        if !self.network.fallback_threshold.is_finite() || self.network.fallback_threshold < 0.0 {
+            anyhow::bail!("network.fallback_threshold must be a finite non-negative number");
+        }
+        Ok(())
     }
 
     pub fn roots(&self) -> Vec<PathBuf> {
@@ -151,5 +167,20 @@ mod tests {
         assert_eq!(config.library.roots, vec!["~/Music"]);
         assert!(config.network.enabled);
         assert_eq!(config.playback.volume, 1.0);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_non_finite_and_out_of_range_values() {
+        let mut config = Config::default();
+        config.playback.volume = f32::NAN;
+        assert!(config.validate().is_err());
+        config.playback.volume = 1.1;
+        assert!(config.validate().is_err());
+        config.playback.volume = 1.0;
+        config.network.fallback_threshold = f32::INFINITY;
+        assert!(config.validate().is_err());
+        config.network.fallback_threshold = -0.1;
+        assert!(config.validate().is_err());
     }
 }

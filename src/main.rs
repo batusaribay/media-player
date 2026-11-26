@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::config::Config;
 use crate::index::Track;
 use crate::matcher::Ranked;
-use crate::output::{Reporter, format_duration};
+use crate::output::{Reporter, clean_line, format_duration};
 
 const EXIT_NO_MATCH: u8 = 1;
 const EXIT_USAGE: u8 = 2;
@@ -50,7 +50,7 @@ struct Cli {
     limit: usize,
 
     /// Playback volume from 0.0 to 1.0.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = parse_volume)]
     volume: Option<f32>,
 
     /// Bypass the index cache for this run.
@@ -92,6 +92,17 @@ enum Command {
     Config,
 }
 
+fn parse_volume(value: &str) -> std::result::Result<f32, String> {
+    let volume = value
+        .parse::<f32>()
+        .map_err(|_| "must be a number".to_string())?;
+    if volume.is_finite() && (0.0..=1.0).contains(&volume) {
+        Ok(volume)
+    } else {
+        Err("must be a finite number from 0.0 to 1.0".to_string())
+    }
+}
+
 struct Failure {
     code: u8,
     message: String,
@@ -130,7 +141,7 @@ fn main() -> ExitCode {
                     })
                 );
             }
-            eprintln!("music-player: {}", failure.message);
+            eprintln!("music-player: {}", clean_line(&failure.message));
             ExitCode::from(failure.code)
         }
     }
@@ -148,7 +159,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
 
     let reporter = Reporter::new(cli.json);
     let config = Config::load().map_err(|error| contextual(EXIT_USAGE, error))?;
-    let volume = cli.volume.unwrap_or(config.playback.volume).clamp(0.0, 2.0);
+    let volume = cli.volume.unwrap_or(config.playback.volume);
 
     match cli.command {
         Some(Command::Config) => {
@@ -220,7 +231,7 @@ fn scan(config: &Config, reporter: &Reporter, no_cache: bool) -> Result<(), Fail
             scan.reused,
             scan.skipped
         );
-        println!("Cache: {}", scan.cache.display());
+        println!("Cache: {}", clean_line(&scan.cache.display().to_string()));
     }
     Ok(())
 }
@@ -272,7 +283,7 @@ fn search(
                         "{}. {}  {}",
                         position + 1,
                         describe(&hit.track),
-                        hit.track.path
+                        clean_line(&hit.track.path)
                     );
                 }
             }
@@ -308,9 +319,9 @@ fn search(
                 println!(
                     "{}. {}  {}  {}",
                     position + 1,
-                    remote.title,
+                    clean_line(&remote.title),
                     format_duration(remote.duration_ms),
-                    remote.url
+                    clean_line(&remote.url)
                 );
             }
         }
@@ -507,9 +518,41 @@ fn local_tracks(config: &Config, no_cache: bool) -> Result<Vec<Track>, Failure> 
 
 fn describe(track: &Track) -> String {
     let duration = format_duration(track.duration_ms);
-    if track.artist.is_empty() {
+    let description = if track.artist.is_empty() {
         format!("{} ({duration})", track.title)
     } else {
         format!("{} - {} ({duration})", track.title, track.artist)
+    };
+    clean_line(&description)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_volume_without_accepting_nan() {
+        assert_eq!(parse_volume("0.5").unwrap(), 0.5);
+        assert!(parse_volume("NaN").is_err());
+        assert!(parse_volume("inf").is_err());
+        assert!(parse_volume("-0.1").is_err());
+        assert!(parse_volume("1.1").is_err());
+        assert!(Cli::try_parse_from(["music-player", "--volume", "NaN", "song"]).is_err());
+    }
+
+    #[test]
+    fn descriptions_cannot_inject_terminal_controls() {
+        let track = Track {
+            path: "/music/song.mp3".to_string(),
+            title: "safe\u{1b}[31m".to_string(),
+            artist: "artist\nname".to_string(),
+            album: String::new(),
+            duration_ms: 1_000,
+            size: 0,
+            mtime: 0,
+        };
+        let description = describe(&track);
+        assert!(!description.chars().any(char::is_control));
+        assert!(!description.contains('\u{1b}'));
     }
 }
