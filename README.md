@@ -59,8 +59,19 @@ later plays to rebuild or download again.
 
 ## Config
 
-Reads `~/.config/music-player/config.toml` if present. Flags override the file;
-defaults apply otherwise.
+Optional. Reads `~/.config/music-player/config.toml` if present. Flags override the file; defaults apply otherwise.
+
+```toml
+[library]
+roots = ["~/Music"]
+
+[playback]
+volume = 1.0
+
+[network]
+enabled = true
+fallback_threshold = 0.55
+```
 
 ## Install
 
