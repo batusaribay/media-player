@@ -115,16 +115,28 @@ pub fn config_path() -> PathBuf {
     if let Some(path) = std::env::var_os("MUSIC_PLAYER_CONFIG") {
         return PathBuf::from(path);
     }
-    base_dir(dirs::config_dir())
-        .join("music-player")
-        .join("config.toml")
+    config_base().join("music-player").join("config.toml")
 }
 
 pub fn cache_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("MUSIC_PLAYER_CACHE") {
         return PathBuf::from(path);
     }
-    base_dir(dirs::cache_dir()).join("music-player")
+    cache_base().join("music-player")
+}
+
+fn config_base() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return home_dir().join(".config");
+    }
+    dirs::config_dir().unwrap_or_else(|| home_dir().join(".config"))
+}
+
+fn cache_base() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return home_dir().join(".cache");
+    }
+    dirs::cache_dir().unwrap_or_else(|| home_dir().join(".cache"))
 }
 
 pub fn expand(path: &str) -> PathBuf {
@@ -139,10 +151,6 @@ pub fn expand(path: &str) -> PathBuf {
 
 fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn base_dir(dir: Option<PathBuf>) -> PathBuf {
-    dir.unwrap_or_else(|| home_dir().join(".local").join("share"))
 }
 
 #[cfg(test)]

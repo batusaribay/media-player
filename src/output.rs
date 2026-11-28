@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 pub struct Reporter {
     json: bool,
 }
@@ -13,13 +15,46 @@ impl Reporter {
 
     pub fn emit(&self, value: serde_json::Value) {
         if self.json {
-            println!("{value}");
+            line(value.to_string());
         }
     }
 
     pub fn note(&self, text: &str) {
         if !self.json {
             eprintln!("{}", clean_line(text));
+        }
+    }
+}
+
+/// Write one line to stdout. A closed pipe means the reader is done, so it is
+/// not an error; it ends the command quietly instead of panicking in `println!`.
+pub fn line(text: impl AsRef<str>) {
+    write(text.as_ref().as_bytes(), true);
+}
+
+pub fn raw(text: &str) {
+    write(text.as_bytes(), false);
+}
+
+fn write(bytes: &[u8], newline: bool) {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let result = out
+        .write_all(bytes)
+        .and_then(|()| {
+            if newline {
+                out.write_all(b"\n")
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| out.flush());
+    match result {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(error) => {
+            eprintln!("music-player: could not write output: {error}");
+            std::process::exit(1);
         }
     }
 }

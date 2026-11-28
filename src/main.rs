@@ -18,10 +18,8 @@ use crate::index::Track;
 use crate::output::{Reporter, clean_line, format_duration};
 
 const EXIT_NO_MATCH: u8 = 1;
+const EXIT_FAILURE: u8 = 1;
 const EXIT_USAGE: u8 = 2;
-const EXIT_INDEX: u8 = 3;
-const EXIT_NETWORK: u8 = 4;
-const EXIT_PLAYBACK: u8 = 5;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -179,13 +177,13 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             if json {
-                println!(
-                    "{}",
+                output::line(
                     json!({
                         "event": "error",
                         "code": failure.code,
                         "message": failure.message,
                     })
+                    .to_string(),
                 );
             }
             eprintln!("music-player: {}", clean_line(&failure.message));
@@ -200,19 +198,19 @@ fn run(cli: Cli) -> Result<(), Failure> {
         command
             .print_help()
             .map_err(|error| contextual(EXIT_USAGE, error.into()))?;
-        println!();
+        output::line("");
         return Ok(());
     }
 
     let reporter = Reporter::new(cli.json);
-    let config = Config::load().map_err(|error| contextual(EXIT_USAGE, error))?;
+    let config = Config::load().map_err(|error| contextual(EXIT_FAILURE, error))?;
 
     match cli.command {
         Some(Command::Config) => {
             if reporter.is_json() {
                 reporter.emit(config.to_json());
             } else {
-                print!("{}", config.to_toml());
+                output::raw(&config.to_toml());
             }
             Ok(())
         }
@@ -279,7 +277,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Some(Command::Stop) => send(&reporter, request("stop")),
         Some(Command::Quit) => send(&reporter, request("quit")),
-        Some(Command::Daemon) => daemon::run().map_err(|error| contextual(EXIT_PLAYBACK, error)),
+        Some(Command::Daemon) => daemon::run().map_err(|error| contextual(EXIT_FAILURE, error)),
         None => {
             let query = cli.query.expect("query checked before config load");
             play_query(
@@ -297,7 +295,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
 
 fn scan(config: &Config, reporter: &Reporter, no_cache: bool) -> Result<(), Failure> {
     let roots = config.roots();
-    let scan = index::load(&roots, !no_cache).map_err(|error| contextual(EXIT_INDEX, error))?;
+    let scan = index::load(&roots, !no_cache).map_err(|error| contextual(EXIT_FAILURE, error))?;
 
     reporter.emit(json!({
         "event": "scan",
@@ -310,15 +308,18 @@ fn scan(config: &Config, reporter: &Reporter, no_cache: bool) -> Result<(), Fail
     }));
 
     if !reporter.is_json() {
-        println!(
+        output::line(format!(
             "Indexed {} tracks from {} roots ({} probed, {} reused, {} skipped)",
             scan.tracks.len(),
             roots.len(),
             scan.probed,
             scan.reused,
             scan.skipped
-        );
-        println!("Cache: {}", clean_line(&scan.cache.display().to_string()));
+        ));
+        output::line(format!(
+            "Cache: {}",
+            clean_line(&scan.cache.display().to_string())
+        ));
     }
     Ok(())
 }
@@ -336,6 +337,8 @@ fn search(
         return Err(Failure::usage("empty query"));
     }
     let limit = limit.max(1);
+    let remote_allowed =
+        matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled);
 
     if matches!(source, Source::Auto | Source::Local) {
         let tracks = local_tracks(config, no_cache)?;
@@ -366,21 +369,21 @@ fn search(
             }));
             if !reporter.is_json() {
                 for (position, hit) in ranked.iter().take(limit).enumerate() {
-                    println!(
+                    output::line(format!(
                         "{}. {}  {}",
                         position + 1,
                         describe(&hit.track),
                         clean_line(&hit.track.path)
-                    );
+                    ));
                 }
             }
             return Ok(());
         }
     }
 
-    if matches!(source, Source::Auto | Source::Youtube) {
+    if remote_allowed {
         let results =
-            youtube::search(query, limit).map_err(|error| contextual(EXIT_NETWORK, error))?;
+            youtube::search(query, limit).map_err(|error| contextual(EXIT_FAILURE, error))?;
         if results.is_empty() {
             return Err(Failure::new(
                 EXIT_NO_MATCH,
@@ -403,13 +406,13 @@ fn search(
         }));
         if !reporter.is_json() {
             for (position, remote) in results.iter().enumerate() {
-                println!(
+                output::line(format!(
                     "{}. {}  {}  {}",
                     position + 1,
                     clean_line(&remote.title),
                     format_duration(remote.duration_ms),
                     clean_line(&remote.url)
-                );
+                ));
             }
         }
         return Ok(());
@@ -448,7 +451,7 @@ fn play_query(
             "url": &track.url,
         }));
         if !reporter.is_json() {
-            println!("{}", format_duration(track.duration_ms));
+            output::line(format_duration(track.duration_ms));
         }
         return Ok(());
     }
@@ -515,7 +518,7 @@ fn resolve_track(
         ));
     }
 
-    let results = youtube::search(query, 1).map_err(|error| contextual(EXIT_NETWORK, error))?;
+    let results = youtube::search(query, 1).map_err(|error| contextual(EXIT_FAILURE, error))?;
     let Some(remote) = results.into_iter().next() else {
         return Err(Failure::new(
             EXIT_NO_MATCH,
@@ -524,7 +527,7 @@ fn resolve_track(
     };
     let path = if fetch {
         youtube::fetch(&remote)
-            .map_err(|error| contextual(EXIT_NETWORK, error))?
+            .map_err(|error| contextual(EXIT_FAILURE, error))?
             .display()
             .to_string()
     } else {
@@ -566,10 +569,10 @@ fn request(command: &str) -> Request {
 }
 
 fn send(reporter: &Reporter, request: Request) -> Result<(), Failure> {
-    let response = daemon::request(request).map_err(|error| contextual(EXIT_PLAYBACK, error))?;
+    let response = daemon::request(request).map_err(|error| contextual(EXIT_FAILURE, error))?;
     if !response.ok {
         return Err(Failure::new(
-            EXIT_PLAYBACK,
+            EXIT_FAILURE,
             response
                 .error
                 .unwrap_or_else(|| "the daemon rejected the command".to_string()),
@@ -588,7 +591,7 @@ fn send(reporter: &Reporter, request: Request) -> Result<(), Failure> {
 fn print_response(response: &Response) {
     if let Some(queue) = &response.queue {
         if queue.is_empty() {
-            println!("Queue is empty");
+            output::line("Queue is empty");
             return;
         }
         let current = response
@@ -597,12 +600,12 @@ fn print_response(response: &Response) {
             .and_then(|status| status.queue_index);
         for (index, track) in queue.iter().enumerate() {
             let marker = if Some(index) == current { ">" } else { " " };
-            println!(
+            output::line(format!(
                 "{marker} {}. {}  {}",
                 index + 1,
                 describe_queue_track(track),
                 format_duration(track.duration_ms)
-            );
+            ));
         }
         return;
     }
@@ -617,7 +620,7 @@ fn print_response(response: &Response) {
             let position = format_duration(status.position_ms);
             let duration = format_duration(track.duration_ms);
             let index = status.queue_index.map(|index| index + 1).unwrap_or(0);
-            println!(
+            output::line(format!(
                 "{}: {}  {} / {}  volume {:.2}  loop {}  queue {}/{}",
                 status.state,
                 describe_queue_track(track),
@@ -627,13 +630,13 @@ fn print_response(response: &Response) {
                 loop_label,
                 index,
                 status.queue_len
-            );
+            ));
         }
         None => {
-            println!(
+            output::line(format!(
                 "{}: no track  volume {:.2}  loop {}  queue {}",
                 status.state, volume, loop_label, status.queue_len
-            );
+            ));
         }
     }
 }
@@ -649,7 +652,7 @@ fn describe_queue_track(track: &QueueTrack) -> String {
 
 fn local_tracks(config: &Config, no_cache: bool) -> Result<Vec<Track>, Failure> {
     let roots: Vec<PathBuf> = config.roots();
-    let scan = index::load(&roots, !no_cache).map_err(|error| contextual(EXIT_INDEX, error))?;
+    let scan = index::load(&roots, !no_cache).map_err(|error| contextual(EXIT_FAILURE, error))?;
     Ok(scan.tracks)
 }
 

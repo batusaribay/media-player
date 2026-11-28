@@ -72,22 +72,6 @@ music-player volume 0.6
 music-player quit
 ```
 
-## Config
-
-Optional. Reads `~/.config/music-player/config.toml` if present. Flags override the file; defaults apply otherwise.
-
-```toml
-[library]
-roots = ["~/Music"]
-
-[playback]
-volume = 1.0
-
-[network]
-enabled = true
-fallback_threshold = 0.55
-```
-
 ## Notes
 
 * `play` replaces the queue with the best match. `queue add` appends; if
@@ -105,7 +89,25 @@ fallback_threshold = 0.55
 * The daemon listens only on loopback and requires the token in
   `~/.cache/music-player/daemon.json`.
 
-## Install
+## Config
+
+Optional. Reads `~/.config/music-player/config.toml` if present, or
+`%APPDATA%\music-player\config.toml` on Windows. Flags override the file;
+defaults apply otherwise.
+
+```toml
+[library]
+roots = ["~/Music"]
+
+[playback]
+volume = 1.0
+
+[network]
+enabled = true
+fallback_threshold = 0.55
+```
+
+## Installation
 
 **Requirements:** Rust 1.88+, `git`, `yt-dlp`, `ffmpeg`, and on Linux a working
 ALSA installation. `yt-dlp` is required for YouTube, not for local playback.

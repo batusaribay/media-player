@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config;
 use crate::player::Playback;
+
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
@@ -165,10 +167,9 @@ impl Daemon {
     }
 
     fn add(&mut self, track: Track) -> Result<()> {
-        let start = self.queue.is_empty() && !self.active;
         self.queue.push(track);
-        if start {
-            self.play_index(0)?;
+        if !self.active {
+            self.play_index(self.queue.len() - 1)?;
         }
         Ok(())
     }
@@ -233,7 +234,7 @@ impl Daemon {
             SeekTarget::Absolute(position) => position,
             SeekTarget::Offset(millis) => {
                 let current = playback.position().as_millis() as i64;
-                Duration::from_millis((current + millis).max(0) as u64)
+                Duration::from_millis(current.saturating_add(millis).max(0) as u64)
             }
         };
         playback.seek(position)
@@ -517,7 +518,17 @@ fn serve(daemon: &mut Daemon, stream: TcpStream) -> bool {
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
+    {
+        let mut request = reader.by_ref().take(MAX_REQUEST_BYTES + 1);
+        if request.read_line(&mut line).is_err() {
+            return false;
+        }
+    }
+    if line.len() as u64 > MAX_REQUEST_BYTES {
+        write_response(
+            reader.get_mut(),
+            &Response::error("bad request: message too large"),
+        );
         return false;
     }
     if line.trim().is_empty() {
@@ -589,9 +600,24 @@ fn ensure_daemon() -> Result<(u16, String)> {
         return Ok((state.port, state.token));
     }
 
+    let _lock = match acquire_start_lock() {
+        Some(lock) => lock,
+        None => return wait_for_daemon(),
+    };
+
+    if let Some(state) = read_state()
+        && can_connect(state.port)
+    {
+        return Ok((state.port, state.token));
+    }
+
     let _ = fs::remove_file(state_path());
     spawn_daemon()?;
-    for _ in 0..60 {
+    wait_for_daemon()
+}
+
+fn wait_for_daemon() -> Result<(u16, String)> {
+    for _ in 0..100 {
         sleep(Duration::from_millis(50));
         if let Some(state) = read_state()
             && can_connect(state.port)
@@ -600,6 +626,56 @@ fn ensure_daemon() -> Result<(u16, String)> {
         }
     }
     bail!("daemon did not start")
+}
+
+struct StartLock {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_start_lock() -> Option<StartLock> {
+    let path = config::cache_dir().join("daemon.lock");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    for attempt in 0..2 {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                return Some(StartLock { path, _file: file });
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && attempt == 0 => {
+                let stale = match fs::metadata(&path) {
+                    Ok(metadata) => metadata
+                        .modified()
+                        .ok()
+                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                        .is_some_and(|age| age > Duration::from_secs(10)),
+                    Err(error) if error.kind() == ErrorKind::NotFound => true,
+                    Err(_) => false,
+                };
+                if stale {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn can_connect(port: u16) -> bool {
@@ -640,11 +716,41 @@ fn read_state() -> Option<StateFile> {
 
 fn write_state(path: &Path, state: &StateFile) -> Result<()> {
     let text = serde_json::to_string(state)?;
-    fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    let tmp = parent.join(format!(".daemon.json.tmp.{}", std::process::id()));
+
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).ok();
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> Result<()> {
+        let mut file = options
+            .open(&tmp)
+            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        file.write_all(text.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("failed to replace {}", path.display()));
     }
     Ok(())
 }
