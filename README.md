@@ -40,6 +40,7 @@ Commands:
   previous  Play the previous track
   volume    Get or set the volume
   status    Show the player state
+  seek      Seek within the current track
   loop      Set or show the loop mode
   stop      Stop playback
   quit      Stop the daemon
@@ -64,6 +65,7 @@ music-player queue add "kind of blue"
 music-player queue list
 music-player loop queue
 music-player status
+music-player seek 1:20
 music-player pause
 music-player next
 music-player volume 0.6
@@ -90,6 +92,8 @@ fallback_threshold = 0.55
 
 * `play` replaces the queue with the best match. `queue add` appends; if
   nothing is playing, it starts playback.
+* `seek` accepts seconds, `mm:ss`, or `hh:mm:ss`, and relative forms such as
+  `+10` or `-5`. It moves inside the current track without changing tracks.
 * `loop` accepts `off`, `track`, or `queue`. `loop queue` repeats the whole
   queue forever.
 * The daemon starts automatically on the first command that needs it. `daemon`

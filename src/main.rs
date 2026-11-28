@@ -110,6 +110,12 @@ enum Command {
     Status,
     /// Set or show the loop mode.
     Loop { mode: Option<LoopMode> },
+    /// Seek within the current track.
+    Seek {
+        /// Position: 30, 1:20, 1:02:03, or relative +10 / -5.
+        #[arg(allow_hyphen_values = true)]
+        position: String,
+    },
     /// Stop playback.
     Stop,
     /// Stop the daemon.
@@ -264,6 +270,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Some(Command::Loop { mode }) => {
             let mut request = request("loop");
             request.mode = mode;
+            send(&reporter, request)
+        }
+        Some(Command::Seek { position }) => {
+            let mut request = request("seek");
+            request.position = Some(position);
             send(&reporter, request)
         }
         Some(Command::Stop) => send(&reporter, request("stop")),
@@ -550,6 +561,7 @@ fn request(command: &str) -> Request {
         track: None,
         volume: None,
         mode: None,
+        position: None,
     }
 }
 
@@ -683,6 +695,16 @@ mod tests {
         ));
         let cli = Cli::try_parse_from(["music-player", "play"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Play { query: None })));
+        let cli = Cli::try_parse_from(["music-player", "seek", "1:20"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Seek { position }) if position == "1:20"
+        ));
+        let cli = Cli::try_parse_from(["music-player", "seek", "-5"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Seek { position }) if position == "-5"
+        ));
     }
 
     #[test]

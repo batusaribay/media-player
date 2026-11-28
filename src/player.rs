@@ -2,7 +2,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 pub struct Playback {
     _stream: rodio::MixerDeviceSink,
@@ -43,6 +43,12 @@ impl Playback {
 
     pub fn stop(&self) {
         self.player.stop();
+    }
+
+    pub fn seek(&self, position: Duration) -> Result<()> {
+        self.player
+            .try_seek(position)
+            .map_err(|error| anyhow!("cannot seek: {error}"))
     }
 
     pub fn set_volume(&self, volume: f32) {

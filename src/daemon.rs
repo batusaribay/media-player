@@ -54,6 +54,8 @@ pub struct Request {
     pub volume: Option<f32>,
     #[serde(default)]
     pub mode: Option<LoopMode>,
+    #[serde(default)]
+    pub position: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -218,6 +220,25 @@ impl Daemon {
         self.active = false;
     }
 
+    fn seek(&mut self, value: &str) -> Result<()> {
+        if !self.active {
+            bail!("nothing is playing");
+        }
+        let target = parse_seek(value)?;
+        let playback = self
+            .playback
+            .as_ref()
+            .ok_or_else(|| anyhow!("nothing is playing"))?;
+        let position = match target {
+            SeekTarget::Absolute(position) => position,
+            SeekTarget::Offset(millis) => {
+                let current = playback.position().as_millis() as i64;
+                Duration::from_millis((current + millis).max(0) as u64)
+            }
+        };
+        playback.seek(position)
+    }
+
     fn set_volume(&mut self, volume: f32) -> Result<()> {
         if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
             bail!("volume must be a finite number from 0.0 to 1.0");
@@ -311,6 +332,12 @@ impl Daemon {
                 }
                 Ok(false)
             }
+            "seek" => request
+                .position
+                .as_deref()
+                .ok_or_else(|| anyhow!("seek needs a position"))
+                .and_then(|position| self.seek(position))
+                .map(|()| false),
             "status" => Ok(false),
             "queue_list" => Ok(false),
             "stop" => {
@@ -341,6 +368,61 @@ impl Daemon {
             Err(error) => (Response::error(format!("{error:#}")), false),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SeekTarget {
+    Absolute(Duration),
+    Offset(i64),
+}
+
+fn parse_seek(value: &str) -> Result<SeekTarget> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("seek needs a position");
+    }
+    let (sign, rest) = if let Some(rest) = value.strip_prefix('+') {
+        (1, rest)
+    } else if let Some(rest) = value.strip_prefix('-') {
+        (-1, rest)
+    } else {
+        (0, value)
+    };
+    let duration = parse_position(rest)?;
+    if sign == 0 {
+        Ok(SeekTarget::Absolute(duration))
+    } else {
+        let millis = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+        Ok(SeekTarget::Offset(sign * millis))
+    }
+}
+
+fn parse_position(value: &str) -> Result<Duration> {
+    let parts: Vec<&str> = value.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        bail!("invalid position: {value}");
+    }
+    let numbers: Vec<u64> = parts
+        .iter()
+        .map(|part| {
+            part.parse::<u64>()
+                .map_err(|_| anyhow!("invalid position: {value}"))
+        })
+        .collect::<Result<_>>()?;
+    let total = match numbers.as_slice() {
+        [seconds] => *seconds,
+        [minutes, seconds] if *seconds < 60 => minutes
+            .checked_mul(60)
+            .and_then(|value| value.checked_add(*seconds))
+            .ok_or_else(|| anyhow!("invalid position: {value}"))?,
+        [hours, minutes, seconds] if *minutes < 60 && *seconds < 60 => hours
+            .checked_mul(3600)
+            .and_then(|value| value.checked_add(minutes * 60))
+            .and_then(|value| value.checked_add(*seconds))
+            .ok_or_else(|| anyhow!("invalid position: {value}"))?,
+        _ => bail!("invalid position: {value}"),
+    };
+    Ok(Duration::from_secs(total))
 }
 
 pub fn next_index(current: Option<usize>, len: usize, mode: LoopMode) -> Option<usize> {
@@ -597,6 +679,28 @@ mod tests {
         assert_eq!(previous_index(Some(0), 3, LoopMode::Track), None);
         assert_eq!(previous_index(Some(0), 3, LoopMode::Queue), Some(2));
         assert_eq!(previous_index(None, 0, LoopMode::Queue), None);
+    }
+
+    #[test]
+    fn parses_absolute_and_relative_seek_positions() {
+        assert_eq!(
+            parse_seek("30").unwrap(),
+            SeekTarget::Absolute(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_seek("1:20").unwrap(),
+            SeekTarget::Absolute(Duration::from_secs(80))
+        );
+        assert_eq!(
+            parse_seek("1:02:03").unwrap(),
+            SeekTarget::Absolute(Duration::from_secs(3723))
+        );
+        assert_eq!(parse_seek("+10").unwrap(), SeekTarget::Offset(10_000));
+        assert_eq!(parse_seek("-5").unwrap(), SeekTarget::Offset(-5_000));
+        assert!(parse_seek("").is_err());
+        assert!(parse_seek("1:60").is_err());
+        assert!(parse_seek("1:2:3:4").is_err());
+        assert!(parse_seek("abc").is_err());
     }
 
     #[test]
