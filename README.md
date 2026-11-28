@@ -6,15 +6,23 @@ A Rust CLI to search and play music from a local library or YouTube
 
 ## Why this exists
 
-Most players ask you to build a library, manage a queue, or keep a daemon running. This one takes a name. It scans your music folder once, caches the tags, ranks candidates with a forgiving matcher, and plays the best hit through rodio. If no local track is convincing, it asks YouTube through yt-dlp and caches the audio for the next play.
+A player is not a one-shot command. This one keeps a small daemon in the
+background, so `music-player play` returns immediately and the music keeps
+going. The queue, loop mode, and volume stay in the daemon; the CLI stays
+scriptable and works from any terminal.
 
 ## How it works
 
-1. `scan` walks every configured root, reads title, artist, album, and duration with lofty, and writes a cache keyed by path, size, and modification time. Unchanged files are reused on later runs.
-2. Matching folds case, diacritics, and punctuation, drops noise words, and scores each query token against title, artist, album, and filename. Exact and prefix hits rank highest, then substrings, then edit-distance matches for typos.
-3. Playback decodes the file with rodio and blocks until the track ends or you press Ctrl-C. Supported local formats are mp3, flac, m4a/mp4, ogg, wav, and aac.
-4. With `--source auto`, a best local score below `network.fallback_threshold` falls through to `yt-dlp ytsearch`, downloads the audio once into the cache, and reuses it on later runs. webm and opus downloads are transcoded to m4a with ffmpeg.
-5. Every command supports `--json` for machine-readable events on stdout. Human status goes to stderr, so pipelines stay clean.
+1. The CLI resolves the query against the local index or YouTube and downloads
+   YouTube audio into the cache.
+2. It sends the track to a loopback daemon over a small JSON protocol. The
+   daemon owns rodio playback, so the command exits and the music continues.
+3. The daemon holds the queue, loop mode, and volume. `next`, `pause`, `queue
+   add`, and `loop` operate on it. It starts on first use and exits with
+   `quit`.
+4. The index cache, downloaded audio, and daemon state live under
+   `~/.cache/music-player`.
+5. Commands that return data support `--json`; diagnostics go to stderr.
 
 ## Usage
 
@@ -22,19 +30,26 @@ Most players ask you to build a library, manage a queue, or keep a daemon runnin
 music-player [OPTIONS] [QUERY] [COMMAND]
 
 Commands:
-  play     Play the best match
-  search   List ranked matches without playing
-  youtube  Play from YouTube only
-  scan     Rebuild the local index
-  config   Print the resolved config
-  help     Print this message or the help of the given subcommand(s)
-
-Arguments:
-  [QUERY]  Song name or search query
+  play      Play the best match, or resume when no query is given
+  search    List ranked matches without playing
+  youtube   Play from YouTube only
+  queue     Manage the queue
+  pause     Pause playback
+  resume    Resume playback
+  next      Play the next track
+  previous  Play the previous track
+  volume    Get or set the volume
+  status    Show the player state
+  loop      Set or show the loop mode
+  stop      Stop playback
+  quit      Stop the daemon
+  daemon    Run the daemon in the foreground
+  scan      Rebuild the local index
+  config    Print the resolved config
 
 Options:
       --json             Emit JSON to stdout
-      --source <SOURCE>  Where to look for the song [default: auto] [possible values: auto, local, youtube]
+      --source <SOURCE>  Where to look for the song [default: auto]
       --limit <LIMIT>    Maximum number of results [default: 10]
       --volume <VOLUME>  Playback volume from 0.0 to 1.0
       --no-cache         Bypass the index cache for this run
@@ -43,19 +58,17 @@ Options:
   -V, --version          Print version
 ```
 
-```text
+```bash
 music-player "bohemian rhapsody"
-music-player search "kind of blue"
-music-player youtube "lofi hip hop"
-music-player --json --source youtube "blue in green"
+music-player queue add "kind of blue"
+music-player queue list
+music-player loop queue
+music-player status
+music-player pause
+music-player next
+music-player volume 0.6
+music-player quit
 ```
-
-## Notes
-
-`network.enabled` gates only the automatic fallback; an explicit `youtube`
-request always works. The index and downloaded audio are cached under
-`~/.cache/music-player`, so deleting that directory reclaims space and causes
-later plays to rebuild or download again.
 
 ## Config
 
@@ -72,6 +85,21 @@ volume = 1.0
 enabled = true
 fallback_threshold = 0.55
 ```
+
+## Notes
+
+* `play` replaces the queue with the best match. `queue add` appends; if
+  nothing is playing, it starts playback.
+* `loop` accepts `off`, `track`, or `queue`. `loop queue` repeats the whole
+  queue forever.
+* The daemon starts automatically on the first command that needs it. `daemon`
+  runs it in the foreground, `stop` stops playback, and `quit` exits the
+  daemon.
+* The queue is in memory. Quitting the daemon clears it.
+* There is no autoplay or recommendation engine. The queue is what you add to
+  it.
+* The daemon listens only on loopback and requires the token in
+  `~/.cache/music-player/daemon.json`.
 
 ## Install
 

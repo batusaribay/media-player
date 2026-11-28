@@ -1,19 +1,20 @@
 mod config;
+mod daemon;
 mod index;
 mod matcher;
 mod output;
 mod player;
 mod youtube;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::json;
 
 use crate::config::Config;
+use crate::daemon::{LoopMode, Request, Response, Track as QueueTrack};
 use crate::index::Track;
-use crate::matcher::Ranked;
 use crate::output::{Reporter, clean_line, format_duration};
 
 const EXIT_NO_MATCH: u8 = 1;
@@ -28,7 +29,7 @@ const EXIT_PLAYBACK: u8 = 5;
     version,
     about = "A Rust CLI to search and play music from a local library or YouTube",
     styles = clap::builder::Styles::plain(),
-    after_help = "Examples:\n  music-player \"bohemian rhapsody\"\n  music-player search \"kind of blue\"\n  music-player youtube \"lofi hip hop\"\n  music-player --json --source youtube \"blue in green\""
+    after_help = "Examples:\n  music-player \"bohemian rhapsody\"\n  music-player queue add \"kind of blue\"\n  music-player queue list\n  music-player loop queue\n  music-player status"
 )]
 struct Cli {
     /// Song name or search query.
@@ -71,10 +72,10 @@ enum Source {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Play the best match.
+    /// Play the best match, or resume when no query is given.
     Play {
         /// Song name or search query.
-        query: String,
+        query: Option<String>,
     },
     /// List ranked matches without playing.
     Search {
@@ -86,10 +87,50 @@ enum Command {
         /// Song name or search query.
         query: String,
     },
+    /// Manage the queue.
+    Queue {
+        #[command(subcommand)]
+        command: QueueCommand,
+    },
+    /// Pause playback.
+    Pause,
+    /// Resume playback.
+    Resume,
+    /// Play the next track.
+    Next,
+    /// Play the previous track.
+    #[command(alias = "prev")]
+    Previous,
+    /// Get or set the volume.
+    Volume {
+        #[arg(value_parser = parse_volume)]
+        value: Option<f32>,
+    },
+    /// Show the player state.
+    Status,
+    /// Set or show the loop mode.
+    Loop { mode: Option<LoopMode> },
+    /// Stop playback.
+    Stop,
+    /// Stop the daemon.
+    Quit,
+    /// Run the daemon in the foreground.
+    Daemon,
     /// Rebuild the local index.
     Scan,
     /// Print the resolved config.
     Config,
+}
+
+#[derive(Subcommand, Debug)]
+enum QueueCommand {
+    /// Add a track to the queue.
+    Add {
+        /// Song name or search query.
+        query: String,
+    },
+    /// List the queue.
+    List,
 }
 
 fn parse_volume(value: &str) -> std::result::Result<f32, String> {
@@ -159,7 +200,6 @@ fn run(cli: Cli) -> Result<(), Failure> {
 
     let reporter = Reporter::new(cli.json);
     let config = Config::load().map_err(|error| contextual(EXIT_USAGE, error))?;
-    let volume = cli.volume.unwrap_or(config.playback.volume);
 
     match cli.command {
         Some(Command::Config) => {
@@ -179,28 +219,64 @@ fn run(cli: Cli) -> Result<(), Failure> {
             cli.limit,
             cli.no_cache,
         ),
-        Some(Command::Play { query }) => play(
-            &config,
-            &reporter,
-            &query,
-            cli.source,
-            cli.limit,
-            volume,
-            cli.duration,
-            cli.no_cache,
-        ),
-        Some(Command::Youtube { query }) => {
-            youtube_play(&config, &reporter, &query, volume, cli.duration)
-        }
-        None => {
-            let query = cli.query.expect("query checked before config load");
-            play(
+        Some(Command::Play { query }) => match query {
+            Some(query) => play_query(
                 &config,
                 &reporter,
                 &query,
                 cli.source,
-                cli.limit,
-                volume,
+                cli.volume,
+                cli.duration,
+                cli.no_cache,
+            ),
+            None => {
+                if cli.duration {
+                    return Err(Failure::usage("--duration needs a query"));
+                }
+                send(&reporter, request("resume"))
+            }
+        },
+        Some(Command::Youtube { query }) => play_query(
+            &config,
+            &reporter,
+            &query,
+            Source::Youtube,
+            cli.volume,
+            cli.duration,
+            cli.no_cache,
+        ),
+        Some(Command::Queue { command }) => match command {
+            QueueCommand::Add { query } => {
+                queue_add(&config, &reporter, &query, cli.source, cli.no_cache)
+            }
+            QueueCommand::List => send(&reporter, request("queue_list")),
+        },
+        Some(Command::Pause) => send(&reporter, request("pause")),
+        Some(Command::Resume) => send(&reporter, request("resume")),
+        Some(Command::Next) => send(&reporter, request("next")),
+        Some(Command::Previous) => send(&reporter, request("previous")),
+        Some(Command::Volume { value }) => {
+            let mut request = request("volume");
+            request.volume = value.or(cli.volume);
+            send(&reporter, request)
+        }
+        Some(Command::Status) => send(&reporter, request("status")),
+        Some(Command::Loop { mode }) => {
+            let mut request = request("loop");
+            request.mode = mode;
+            send(&reporter, request)
+        }
+        Some(Command::Stop) => send(&reporter, request("stop")),
+        Some(Command::Quit) => send(&reporter, request("quit")),
+        Some(Command::Daemon) => daemon::run().map_err(|error| contextual(EXIT_PLAYBACK, error)),
+        None => {
+            let query = cli.query.expect("query checked before config load");
+            play_query(
+                &config,
+                &reporter,
+                &query,
+                cli.source,
+                cli.volume,
                 cli.duration,
                 cli.no_cache,
             )
@@ -334,14 +410,12 @@ fn search(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn play(
+fn play_query(
     config: &Config,
     reporter: &Reporter,
     query: &str,
     source: Source,
-    _limit: usize,
-    volume: f32,
+    volume: Option<f32>,
     duration_only: bool,
     no_cache: bool,
 ) -> Result<(), Failure> {
@@ -350,6 +424,56 @@ fn play(
         return Err(Failure::usage("empty query"));
     }
 
+    let track = resolve_track(config, reporter, query, source, no_cache, !duration_only)?;
+
+    if duration_only {
+        reporter.emit(json!({
+            "event": "duration",
+            "source": &track.source,
+            "title": &track.title,
+            "artist": &track.artist,
+            "duration_ms": track.duration_ms,
+            "path": &track.path,
+            "url": &track.url,
+        }));
+        if !reporter.is_json() {
+            println!("{}", format_duration(track.duration_ms));
+        }
+        return Ok(());
+    }
+
+    let mut request = request("play");
+    request.track = Some(track);
+    request.volume = volume;
+    send(reporter, request)
+}
+
+fn queue_add(
+    config: &Config,
+    reporter: &Reporter,
+    query: &str,
+    source: Source,
+    no_cache: bool,
+) -> Result<(), Failure> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(Failure::usage("empty query"));
+    }
+
+    let track = resolve_track(config, reporter, query, source, no_cache, true)?;
+    let mut request = request("queue_add");
+    request.track = Some(track);
+    send(reporter, request)
+}
+
+fn resolve_track(
+    config: &Config,
+    reporter: &Reporter,
+    query: &str,
+    source: Source,
+    no_cache: bool,
+    fetch: bool,
+) -> Result<QueueTrack, Failure> {
     let remote_allowed =
         matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled);
     let local_allowed = matches!(source, Source::Auto | Source::Local);
@@ -360,7 +484,7 @@ fn play(
         if let Some(top) = ranked.first() {
             let confident = top.score >= config.network.fallback_threshold;
             if confident || source == Source::Local || !remote_allowed {
-                return play_local(reporter, top, duration_only, volume);
+                return Ok(local_queue_track(&top.track));
             }
             reporter.note(&format!(
                 "No confident local match for \"{query}\", trying YouTube."
@@ -387,127 +511,128 @@ fn play(
             format!("no YouTube match for \"{query}\""),
         ));
     };
-
-    if duration_only {
-        reporter.emit(json!({
-            "event": "duration",
-            "query": query,
-            "source": "youtube",
-            "title": &remote.title,
-            "artist": &remote.channel,
-            "duration_ms": remote.duration_ms,
-            "url": &remote.url,
-        }));
-        if !reporter.is_json() {
-            println!("{}", format_duration(remote.duration_ms));
-        }
-        return Ok(());
-    }
-
-    let path = youtube::fetch(&remote).map_err(|error| contextual(EXIT_NETWORK, error))?;
-    reporter.emit(json!({
-        "event": "play",
-        "query": query,
-        "source": "youtube",
-        "id": &remote.id,
-        "title": &remote.title,
-        "artist": &remote.channel,
-        "duration_ms": remote.duration_ms,
-        "url": &remote.url,
-        "path": path.display().to_string(),
-    }));
-    reporter.note(&format!(
-        "Playing from YouTube: {} ({})",
-        remote.title,
-        format_duration(remote.duration_ms)
-    ));
-    player::play(&path, volume).map_err(|error| contextual(EXIT_PLAYBACK, error))
-}
-
-fn play_local(
-    reporter: &Reporter,
-    ranked: &Ranked,
-    duration_only: bool,
-    volume: f32,
-) -> Result<(), Failure> {
-    let track = &ranked.track;
-
-    reporter.emit(json!({
-        "event": if duration_only { "duration" } else { "play" },
-        "source": "local",
-        "title": &track.title,
-        "artist": &track.artist,
-        "album": &track.album,
-        "duration_ms": track.duration_ms,
-        "path": &track.path,
-        "score": ranked.score,
-    }));
-
-    if duration_only {
-        if !reporter.is_json() {
-            println!("{}", format_duration(track.duration_ms));
-        }
-        return Ok(());
-    }
-
-    reporter.note(&format!("Playing: {}", describe(track)));
-    player::play(Path::new(&track.path), volume).map_err(|error| contextual(EXIT_PLAYBACK, error))
-}
-
-fn youtube_play(
-    _config: &Config,
-    reporter: &Reporter,
-    query: &str,
-    volume: f32,
-    duration_only: bool,
-) -> Result<(), Failure> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Err(Failure::usage("empty query"));
-    }
-
-    let results = youtube::search(query, 1).map_err(|error| contextual(EXIT_NETWORK, error))?;
-    let Some(remote) = results.into_iter().next() else {
-        return Err(Failure::new(
-            EXIT_NO_MATCH,
-            format!("no YouTube match for \"{query}\""),
-        ));
+    let path = if fetch {
+        youtube::fetch(&remote)
+            .map_err(|error| contextual(EXIT_NETWORK, error))?
+            .display()
+            .to_string()
+    } else {
+        String::new()
     };
 
-    if duration_only {
-        reporter.emit(json!({
-            "event": "duration",
-            "query": query,
-            "source": "youtube",
-            "title": &remote.title,
-            "artist": &remote.channel,
-            "duration_ms": remote.duration_ms,
-            "url": &remote.url,
-        }));
-        if !reporter.is_json() {
-            println!("{}", format_duration(remote.duration_ms));
-        }
-        return Ok(());
+    Ok(QueueTrack {
+        title: remote.title,
+        artist: remote.channel,
+        album: String::new(),
+        duration_ms: remote.duration_ms,
+        path,
+        source: "youtube".to_string(),
+        url: Some(remote.url),
+    })
+}
+
+fn local_queue_track(track: &Track) -> QueueTrack {
+    QueueTrack {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration_ms: track.duration_ms,
+        path: track.path.clone(),
+        source: "local".to_string(),
+        url: None,
+    }
+}
+
+fn request(command: &str) -> Request {
+    Request {
+        token: String::new(),
+        command: command.to_string(),
+        track: None,
+        volume: None,
+        mode: None,
+    }
+}
+
+fn send(reporter: &Reporter, request: Request) -> Result<(), Failure> {
+    let response = daemon::request(request).map_err(|error| contextual(EXIT_PLAYBACK, error))?;
+    if !response.ok {
+        return Err(Failure::new(
+            EXIT_PLAYBACK,
+            response
+                .error
+                .unwrap_or_else(|| "the daemon rejected the command".to_string()),
+        ));
     }
 
-    let path = youtube::fetch(&remote).map_err(|error| contextual(EXIT_NETWORK, error))?;
-    reporter.emit(json!({
-        "event": "play",
-        "query": query,
-        "source": "youtube",
-        "id": &remote.id,
-        "title": &remote.title,
-        "artist": &remote.channel,
-        "duration_ms": remote.duration_ms,
-        "url": &remote.url,
-        "path": path.display().to_string(),
-    }));
-    reporter.note(&format!(
-        "Playing from YouTube: {} ({})",
-        remote.title,
-        format_duration(remote.duration_ms)
-    ));
-    player::play(&path, volume).map_err(|error| contextual(EXIT_PLAYBACK, error))
+    if reporter.is_json() {
+        let value = serde_json::to_value(&response).unwrap_or_else(|_| json!({"ok": true}));
+        reporter.emit(value);
+    } else {
+        print_response(&response);
+    }
+    Ok(())
+}
+
+fn print_response(response: &Response) {
+    if let Some(queue) = &response.queue {
+        if queue.is_empty() {
+            println!("Queue is empty");
+            return;
+        }
+        let current = response
+            .status
+            .as_ref()
+            .and_then(|status| status.queue_index);
+        for (index, track) in queue.iter().enumerate() {
+            let marker = if Some(index) == current { ">" } else { " " };
+            println!(
+                "{marker} {}. {}  {}",
+                index + 1,
+                describe_queue_track(track),
+                format_duration(track.duration_ms)
+            );
+        }
+        return;
+    }
+
+    let Some(status) = &response.status else {
+        return;
+    };
+    let volume = status.volume;
+    let loop_label = status.loop_mode.label();
+    match &status.track {
+        Some(track) => {
+            let position = format_duration(status.position_ms);
+            let duration = format_duration(track.duration_ms);
+            let index = status.queue_index.map(|index| index + 1).unwrap_or(0);
+            println!(
+                "{}: {}  {} / {}  volume {:.2}  loop {}  queue {}/{}",
+                status.state,
+                describe_queue_track(track),
+                position,
+                duration,
+                volume,
+                loop_label,
+                index,
+                status.queue_len
+            );
+        }
+        None => {
+            println!(
+                "{}: no track  volume {:.2}  loop {}  queue {}",
+                status.state, volume, loop_label, status.queue_len
+            );
+        }
+    }
+}
+
+fn describe_queue_track(track: &QueueTrack) -> String {
+    let description = if track.artist.is_empty() {
+        track.title.clone()
+    } else {
+        format!("{} - {}", track.title, track.artist)
+    };
+    clean_line(&description)
 }
 
 fn local_tracks(config: &Config, no_cache: bool) -> Result<Vec<Track>, Failure> {
@@ -538,6 +663,26 @@ mod tests {
         assert!(parse_volume("-0.1").is_err());
         assert!(parse_volume("1.1").is_err());
         assert!(Cli::try_parse_from(["music-player", "--volume", "NaN", "song"]).is_err());
+    }
+
+    #[test]
+    fn parses_daemon_commands() {
+        let cli = Cli::try_parse_from(["music-player", "queue", "add", "song"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Queue {
+                command: QueueCommand::Add { .. }
+            })
+        ));
+        let cli = Cli::try_parse_from(["music-player", "loop", "queue"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Loop {
+                mode: Some(LoopMode::Queue)
+            })
+        ));
+        let cli = Cli::try_parse_from(["music-player", "play"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Play { query: None })));
     }
 
     #[test]

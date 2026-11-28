@@ -1,0 +1,608 @@
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config;
+use crate::player::Playback;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    pub path: String,
+    pub source: String,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopMode {
+    #[default]
+    Off,
+    Track,
+    Queue,
+}
+
+impl LoopMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Track => "track",
+            Self::Queue => "queue",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    #[serde(default)]
+    pub token: String,
+    pub command: String,
+    #[serde(default)]
+    pub track: Option<Track>,
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub mode: Option<LoopMode>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Vec<Track>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_mode: Option<LoopMode>,
+}
+
+impl Response {
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(message.into()),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Status {
+    pub state: String,
+    pub track: Option<Track>,
+    pub position_ms: u64,
+    pub volume: f32,
+    pub loop_mode: LoopMode,
+    pub queue_len: usize,
+    pub queue_index: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StateFile {
+    port: u16,
+    token: String,
+}
+
+struct Daemon {
+    queue: Vec<Track>,
+    current: Option<usize>,
+    loop_mode: LoopMode,
+    volume: f32,
+    active: bool,
+    playback: Option<Playback>,
+    token: String,
+}
+
+impl Daemon {
+    fn new(volume: f32, token: String) -> Self {
+        Self {
+            queue: Vec::new(),
+            current: None,
+            loop_mode: LoopMode::Off,
+            volume: volume.clamp(0.0, 1.0),
+            active: false,
+            playback: None,
+            token,
+        }
+    }
+
+    fn playback(&mut self) -> Result<&Playback> {
+        if self.playback.is_none() {
+            self.playback = Some(Playback::open(self.volume)?);
+        }
+        Ok(self.playback.as_ref().expect("playback was just created"))
+    }
+
+    fn play_index(&mut self, index: usize) -> Result<()> {
+        let track = self
+            .queue
+            .get(index)
+            .cloned()
+            .ok_or_else(|| anyhow!("queue index {index} is out of range"))?;
+        if track.path.is_empty() {
+            bail!("track has no playable path");
+        }
+        {
+            let volume = self.volume;
+            let playback = self.playback()?;
+            playback.set_volume(volume);
+            playback.play(PathBuf::from(&track.path).as_path())?;
+        }
+        self.current = Some(index);
+        self.active = true;
+        Ok(())
+    }
+
+    fn start(&mut self, track: Track, volume: Option<f32>) -> Result<()> {
+        if let Some(volume) = volume {
+            self.set_volume(volume)?;
+        }
+        self.queue.clear();
+        self.queue.push(track);
+        self.current = None;
+        self.active = false;
+        if let Some(playback) = &self.playback {
+            playback.stop();
+        }
+        self.play_index(0)
+    }
+
+    fn add(&mut self, track: Track) -> Result<()> {
+        let start = self.queue.is_empty() && !self.active;
+        self.queue.push(track);
+        if start {
+            self.play_index(0)?;
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        if !self.active {
+            bail!("nothing is playing");
+        }
+        let playback = self
+            .playback
+            .as_ref()
+            .ok_or_else(|| anyhow!("nothing is playing"))?;
+        playback.pause();
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        if self.active {
+            if let Some(playback) = &self.playback {
+                playback.resume();
+            }
+            return Ok(());
+        }
+        if let Some(index) = self.current {
+            return self.play_index(index);
+        }
+        if !self.queue.is_empty() {
+            return self.play_index(0);
+        }
+        bail!("queue is empty")
+    }
+
+    fn next(&mut self) -> Result<()> {
+        let index = next_index(self.current, self.queue.len(), self.loop_mode)
+            .ok_or_else(|| anyhow!("end of queue"))?;
+        self.play_index(index)
+    }
+
+    fn previous(&mut self) -> Result<()> {
+        let index = previous_index(self.current, self.queue.len(), self.loop_mode)
+            .ok_or_else(|| anyhow!("start of queue"))?;
+        self.play_index(index)
+    }
+
+    fn stop(&mut self) {
+        if let Some(playback) = &self.playback {
+            playback.stop();
+        }
+        self.active = false;
+    }
+
+    fn set_volume(&mut self, volume: f32) -> Result<()> {
+        if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+            bail!("volume must be a finite number from 0.0 to 1.0");
+        }
+        self.volume = volume;
+        if let Some(playback) = &self.playback {
+            playback.set_volume(volume);
+        }
+        Ok(())
+    }
+
+    fn ended(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        if self.loop_mode == LoopMode::Track
+            && let Some(index) = self.current
+        {
+            return self.play_index(index);
+        }
+        match next_index(self.current, self.queue.len(), self.loop_mode) {
+            Some(index) => self.play_index(index),
+            None => {
+                self.active = false;
+                Ok(())
+            }
+        }
+    }
+
+    fn status(&self) -> Status {
+        let track = self
+            .current
+            .and_then(|index| self.queue.get(index))
+            .cloned();
+        let paused = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.is_paused());
+        let state = if self.active {
+            if paused { "paused" } else { "playing" }
+        } else {
+            "stopped"
+        };
+        let position_ms = if self.active {
+            self.playback
+                .as_ref()
+                .map(|playback| playback.position().as_millis() as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Status {
+            state: state.to_string(),
+            track,
+            position_ms,
+            volume: self.volume,
+            loop_mode: self.loop_mode,
+            queue_len: self.queue.len(),
+            queue_index: self.current,
+        }
+    }
+
+    fn handle(&mut self, request: Request) -> (Response, bool) {
+        if request.token != self.token {
+            return (Response::error("unauthorized"), false);
+        }
+
+        let command = request.command.as_str();
+        let result: Result<bool> = match command {
+            "play" => request
+                .track
+                .ok_or_else(|| anyhow!("play needs a track"))
+                .and_then(|track| self.start(track, request.volume))
+                .map(|()| false),
+            "queue_add" => request
+                .track
+                .ok_or_else(|| anyhow!("queue_add needs a track"))
+                .and_then(|track| self.add(track))
+                .map(|()| false),
+            "pause" => self.pause().map(|()| false),
+            "resume" => self.resume().map(|()| false),
+            "next" => self.next().map(|()| false),
+            "previous" => self.previous().map(|()| false),
+            "volume" => match request.volume {
+                Some(volume) => self.set_volume(volume).map(|()| false),
+                None => Ok(false),
+            },
+            "loop" => {
+                if let Some(mode) = request.mode {
+                    self.loop_mode = mode;
+                }
+                Ok(false)
+            }
+            "status" => Ok(false),
+            "queue_list" => Ok(false),
+            "stop" => {
+                self.stop();
+                Ok(false)
+            }
+            "quit" => {
+                self.stop();
+                Ok(true)
+            }
+            other => Err(anyhow!("unknown command: {other}")),
+        };
+
+        match result {
+            Ok(quit) => {
+                let mut response = Response {
+                    ok: true,
+                    status: Some(self.status()),
+                    volume: Some(self.volume),
+                    loop_mode: Some(self.loop_mode),
+                    ..Response::default()
+                };
+                if command == "queue_list" {
+                    response.queue = Some(self.queue.clone());
+                }
+                (response, quit)
+            }
+            Err(error) => (Response::error(format!("{error:#}")), false),
+        }
+    }
+}
+
+pub fn next_index(current: Option<usize>, len: usize, mode: LoopMode) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current {
+        None => Some(0),
+        Some(index) if index + 1 < len => Some(index + 1),
+        Some(_) if mode == LoopMode::Queue => Some(0),
+        Some(_) => None,
+    }
+}
+
+pub fn previous_index(current: Option<usize>, len: usize, mode: LoopMode) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current {
+        None => Some(0),
+        Some(index) if index > 0 => Some(index - 1),
+        Some(_) if mode == LoopMode::Queue => Some(len - 1),
+        Some(_) => None,
+    }
+}
+
+pub fn run() -> Result<()> {
+    let config = config::Config::load()?;
+    let state_path = state_path();
+
+    if let Some(state) = read_state()
+        && can_connect(state.port)
+    {
+        bail!("daemon already running on 127.0.0.1:{}", state.port);
+    }
+
+    if let Some(parent) = state_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let listener =
+        TcpListener::bind(("127.0.0.1", 0)).context("failed to bind the daemon socket")?;
+    listener
+        .set_nonblocking(true)
+        .context("failed to configure the daemon socket")?;
+    let port = listener.local_addr()?.port();
+    let token = new_token();
+    write_state(
+        &state_path,
+        &StateFile {
+            port,
+            token: token.clone(),
+        },
+    )?;
+
+    eprintln!("music-player daemon: 127.0.0.1:{port}");
+    let mut daemon = Daemon::new(config.playback.volume, token);
+
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if serve(&mut daemon, stream) {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => eprintln!("music-player daemon: accept: {error}"),
+        }
+
+        if daemon.active
+            && daemon
+                .playback
+                .as_ref()
+                .is_some_and(|playback| playback.empty())
+            && let Err(error) = daemon.ended()
+        {
+            eprintln!("music-player daemon: {error:#}");
+            daemon.active = false;
+        }
+
+        sleep(Duration::from_millis(100));
+    }
+
+    daemon.stop();
+    let _ = fs::remove_file(&state_path);
+    Ok(())
+}
+
+fn serve(daemon: &mut Daemon, stream: TcpStream) -> bool {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    if line.trim().is_empty() {
+        return false;
+    }
+
+    let request: Request = match serde_json::from_str(&line) {
+        Ok(request) => request,
+        Err(error) => {
+            write_response(
+                reader.get_mut(),
+                &Response::error(format!("bad request: {error}")),
+            );
+            return false;
+        }
+    };
+    let (response, quit) = daemon.handle(request);
+    write_response(reader.get_mut(), &response);
+    quit
+}
+
+fn write_response(stream: &mut TcpStream, response: &Response) {
+    let Ok(text) = serde_json::to_string(response) else {
+        return;
+    };
+    let _ = stream.write_all(text.as_bytes());
+    let _ = stream.write_all(b"\n");
+    let _ = stream.flush();
+}
+
+pub fn request(mut request: Request) -> Result<Response> {
+    let mut last_error = None;
+    for _ in 0..2 {
+        let (port, token) = ensure_daemon()?;
+        request.token = token;
+        match exchange(port, &request) {
+            Ok(response) => return Ok(response),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("daemon did not respond")))
+}
+
+fn exchange(port: u16, request: &Request) -> Result<Response> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
+        .context("cannot reach daemon")?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let text = serde_json::to_string(request)?;
+    stream.write_all(text.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        bail!("daemon closed the connection");
+    }
+    serde_json::from_str(&line).context("invalid daemon response")
+}
+
+fn ensure_daemon() -> Result<(u16, String)> {
+    if let Some(state) = read_state()
+        && can_connect(state.port)
+    {
+        return Ok((state.port, state.token));
+    }
+
+    let _ = fs::remove_file(state_path());
+    spawn_daemon()?;
+    for _ in 0..60 {
+        sleep(Duration::from_millis(50));
+        if let Some(state) = read_state()
+            && can_connect(state.port)
+        {
+            return Ok((state.port, state.token));
+        }
+    }
+    bail!("daemon did not start")
+}
+
+fn can_connect(port: u16) -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
+}
+
+fn spawn_daemon() -> Result<()> {
+    let executable = std::env::current_exe().context("cannot find the music-player executable")?;
+    let mut command = Command::new(executable);
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x00000008 | 0x08000000);
+    }
+    command.spawn().context("failed to start the daemon")?;
+    Ok(())
+}
+
+pub fn state_path() -> PathBuf {
+    config::cache_dir().join("daemon.json")
+}
+
+fn read_state() -> Option<StateFile> {
+    let text = fs::read_to_string(state_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_state(path: &Path, state: &StateFile) -> Result<()> {
+    let text = serde_json::to_string(state)?;
+    fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).ok();
+    }
+    Ok(())
+}
+
+fn new_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}{:x}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_wraps_only_for_queue_loop() {
+        assert_eq!(next_index(None, 3, LoopMode::Off), Some(0));
+        assert_eq!(next_index(Some(0), 3, LoopMode::Off), Some(1));
+        assert_eq!(next_index(Some(2), 3, LoopMode::Off), None);
+        assert_eq!(next_index(Some(2), 3, LoopMode::Track), None);
+        assert_eq!(next_index(Some(2), 3, LoopMode::Queue), Some(0));
+        assert_eq!(next_index(None, 0, LoopMode::Queue), None);
+    }
+
+    #[test]
+    fn previous_wraps_only_for_queue_loop() {
+        assert_eq!(previous_index(None, 3, LoopMode::Off), Some(0));
+        assert_eq!(previous_index(Some(2), 3, LoopMode::Off), Some(1));
+        assert_eq!(previous_index(Some(0), 3, LoopMode::Off), None);
+        assert_eq!(previous_index(Some(0), 3, LoopMode::Track), None);
+        assert_eq!(previous_index(Some(0), 3, LoopMode::Queue), Some(2));
+        assert_eq!(previous_index(None, 0, LoopMode::Queue), None);
+    }
+
+    #[test]
+    fn loop_mode_labels() {
+        assert_eq!(LoopMode::Off.label(), "off");
+        assert_eq!(LoopMode::Track.label(), "track");
+        assert_eq!(LoopMode::Queue.label(), "queue");
+    }
+}
