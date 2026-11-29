@@ -15,14 +15,16 @@ scriptable and works from any terminal.
 
 1. The CLI resolves the query against the local index or YouTube and downloads
    YouTube audio into the cache.
-2. It sends the track to a loopback daemon over a small JSON protocol. The
+2. `save` copies a downloaded track into the library with an
+   `Artist - Title` name and tags, so it plays offline like any local file.
+3. It sends the track to a loopback daemon over a small JSON protocol. The
    daemon owns rodio playback, so the command exits and the music continues.
-3. The daemon holds the queue, loop mode, and volume. `next`, `pause`, `queue
+4. The daemon holds the queue, loop mode, and volume. `next`, `pause`, `queue
    add`, and `loop` operate on it. It starts on first use and exits with
    `quit`.
-4. The index cache, downloaded audio, and daemon state live under
+5. The index cache, downloaded audio, and daemon state live under
    `~/.cache/music-player`.
-5. Commands that return data support `--json`; diagnostics go to stderr.
+6. Commands that return data support `--json`; diagnostics go to stderr.
 
 ## Usage
 
@@ -33,6 +35,7 @@ Commands:
   play      Play the best match, or resume when no query is given
   search    List ranked matches without playing
   youtube   Play from YouTube only
+  save      Save a YouTube track to the local library
   queue     Manage the queue
   pause     Pause playback
   resume    Resume playback
@@ -61,6 +64,8 @@ Options:
 
 ```bash
 music-player "bohemian rhapsody"
+music-player save "kind of blue"
+music-player save --to ~/Music/Jazz
 music-player queue add "kind of blue"
 music-player queue list
 music-player loop queue
@@ -76,6 +81,12 @@ music-player quit
 
 * `play` replaces the queue with the best match. `queue add` appends; if
   nothing is playing, it starts playback.
+* `save` downloads the best YouTube match into `library.download_dir` as
+  `Artist - Title.m4a`, writes title and artist tags, and leaves the file
+  where `scan` will index it. It always searches YouTube, so a similar local
+  track does not block saving a variant; pass `--source local` to check the
+  library instead. Passing no query saves the current YouTube track. Saving
+  the same name twice keeps the existing file.
 * `seek` accepts seconds, `mm:ss`, or `hh:mm:ss`, and relative forms such as
   `+10` or `-5`. It moves inside the current track without changing tracks.
 * `loop` accepts `off`, `track`, or `queue`. `loop queue` repeats the whole
@@ -98,6 +109,7 @@ defaults apply otherwise.
 ```toml
 [library]
 roots = ["~/Music"]
+download_dir = "~/Music"
 
 [playback]
 volume = 1.0
@@ -106,6 +118,10 @@ volume = 1.0
 enabled = true
 fallback_threshold = 0.55
 ```
+
+`download_dir` is optional and defaults to the first entry of `roots`. Set it
+to keep saved tracks separate from the rest of the library; it still has to be
+inside a root for `scan` to find it.
 
 ## Installation
 

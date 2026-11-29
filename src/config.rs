@@ -19,12 +19,15 @@ pub struct Config {
 #[serde(default)]
 pub struct Library {
     pub roots: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_dir: Option<String>,
 }
 
 impl Default for Library {
     fn default() -> Self {
         Self {
             roots: vec!["~/Music".to_string()],
+            download_dir: None,
         }
     }
 }
@@ -82,11 +85,32 @@ impl Config {
         if !self.network.fallback_threshold.is_finite() || self.network.fallback_threshold < 0.0 {
             anyhow::bail!("network.fallback_threshold must be a finite non-negative number");
         }
+        if self
+            .library
+            .download_dir
+            .as_deref()
+            .is_some_and(|dir| dir.trim().is_empty())
+        {
+            anyhow::bail!("library.download_dir must not be empty");
+        }
         Ok(())
     }
 
     pub fn roots(&self) -> Vec<PathBuf> {
         self.library.roots.iter().map(|root| expand(root)).collect()
+    }
+
+    /// Where `save` puts downloaded tracks. Falls back to the first library
+    /// root so a saved track is indexed without extra configuration.
+    pub fn download_dir(&self) -> PathBuf {
+        match self.library.download_dir.as_deref() {
+            Some(dir) => expand(dir),
+            None => self
+                .roots()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| expand("~/Music")),
+        }
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -95,6 +119,7 @@ impl Config {
             "cache_dir": cache_dir().display().to_string(),
             "library": {
                 "roots": self.roots().iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "download_dir": self.download_dir().display().to_string(),
             },
             "playback": {
                 "volume": self.playback.volume,
@@ -173,9 +198,20 @@ mod tests {
     fn default_config_is_stable() {
         let config = Config::default();
         assert_eq!(config.library.roots, vec!["~/Music"]);
+        assert!(config.library.download_dir.is_none());
+        assert_eq!(config.download_dir(), expand("~/Music"));
         assert!(config.network.enabled);
         assert_eq!(config.playback.volume, 1.0);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn download_dir_defaults_to_the_first_root() {
+        let mut config = Config::default();
+        config.library.roots = vec!["/srv/music".to_string(), "/mnt/more".to_string()];
+        assert_eq!(config.download_dir(), PathBuf::from("/srv/music"));
+        config.library.download_dir = Some("~/Saved".to_string());
+        assert_eq!(config.download_dir(), expand("~/Saved"));
     }
 
     #[test]
@@ -189,6 +225,9 @@ mod tests {
         config.network.fallback_threshold = f32::INFINITY;
         assert!(config.validate().is_err());
         config.network.fallback_threshold = -0.1;
+        assert!(config.validate().is_err());
+        config.network.fallback_threshold = 0.5;
+        config.library.download_dir = Some("   ".to_string());
         assert!(config.validate().is_err());
     }
 }

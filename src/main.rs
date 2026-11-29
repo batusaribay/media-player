@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::daemon::{LoopMode, Request, Response, Track as QueueTrack};
 use crate::index::Track;
 use crate::output::{Reporter, clean_line, format_duration};
+use crate::youtube::Remote;
 
 const EXIT_NO_MATCH: u8 = 1;
 const EXIT_FAILURE: u8 = 1;
@@ -27,7 +28,6 @@ const EXIT_USAGE: u8 = 2;
     version,
     about = "A Rust CLI to search and play music from a local library or YouTube",
     styles = clap::builder::Styles::plain(),
-    after_help = "Examples:\n  music-player \"bohemian rhapsody\"\n  music-player queue add \"kind of blue\"\n  music-player queue list\n  music-player loop queue\n  music-player status"
 )]
 struct Cli {
     /// Song name or search query.
@@ -84,6 +84,14 @@ enum Command {
     Youtube {
         /// Song name or search query.
         query: String,
+    },
+    /// Save a YouTube track to the local library.
+    Save {
+        /// Song name or search query. Defaults to the current YouTube track.
+        query: Option<String>,
+        /// Directory to save into. Defaults to library.download_dir.
+        #[arg(long, value_name = "DIR")]
+        to: Option<PathBuf>,
     },
     /// Manage the queue.
     Queue {
@@ -247,6 +255,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Source::Youtube,
             cli.volume,
             cli.duration,
+            cli.no_cache,
+        ),
+        Some(Command::Save { query, to }) => save(
+            &config,
+            &reporter,
+            query.as_deref(),
+            to,
+            cli.source,
             cli.no_cache,
         ),
         Some(Command::Queue { command }) => match command {
@@ -488,6 +504,42 @@ fn resolve_track(
     no_cache: bool,
     fetch: bool,
 ) -> Result<QueueTrack, Failure> {
+    match resolve(config, reporter, query, source, no_cache)? {
+        Resolved::Local(track) => Ok(local_queue_track(&track)),
+        Resolved::Remote(remote) => {
+            let path = if fetch {
+                youtube::fetch(&remote)
+                    .map_err(|error| contextual(EXIT_FAILURE, error))?
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            Ok(QueueTrack {
+                title: remote.title,
+                artist: remote.channel,
+                album: String::new(),
+                duration_ms: remote.duration_ms,
+                path,
+                source: "youtube".to_string(),
+                url: Some(remote.url),
+            })
+        }
+    }
+}
+
+enum Resolved {
+    Local(Track),
+    Remote(Remote),
+}
+
+fn resolve(
+    config: &Config,
+    reporter: &Reporter,
+    query: &str,
+    source: Source,
+    no_cache: bool,
+) -> Result<Resolved, Failure> {
     let remote_allowed =
         matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled);
     let local_allowed = matches!(source, Source::Auto | Source::Local);
@@ -498,7 +550,7 @@ fn resolve_track(
         if let Some(top) = ranked.first() {
             let confident = top.score >= config.network.fallback_threshold;
             if confident || source == Source::Local || !remote_allowed {
-                return Ok(local_queue_track(&top.track));
+                return Ok(Resolved::Local(top.track.clone()));
             }
             reporter.note(&format!(
                 "No confident local match for \"{query}\", trying YouTube."
@@ -519,29 +571,107 @@ fn resolve_track(
     }
 
     let results = youtube::search(query, 1).map_err(|error| contextual(EXIT_FAILURE, error))?;
-    let Some(remote) = results.into_iter().next() else {
-        return Err(Failure::new(
-            EXIT_NO_MATCH,
-            format!("no YouTube match for \"{query}\""),
-        ));
-    };
-    let path = if fetch {
-        youtube::fetch(&remote)
-            .map_err(|error| contextual(EXIT_FAILURE, error))?
-            .display()
-            .to_string()
-    } else {
-        String::new()
+    let remote = results
+        .into_iter()
+        .next()
+        .ok_or_else(|| Failure::new(EXIT_NO_MATCH, format!("no YouTube match for \"{query}\"")))?;
+    Ok(Resolved::Remote(remote))
+}
+
+fn save(
+    config: &Config,
+    reporter: &Reporter,
+    query: Option<&str>,
+    to: Option<PathBuf>,
+    source: Source,
+    no_cache: bool,
+) -> Result<(), Failure> {
+    // Saving is a download command. A fuzzy local match must not block fetching
+    // a YouTube variant, so auto resolves to YouTube here.
+    let source = save_source(source);
+    let remote = match query {
+        Some(query) => {
+            let query = query.trim();
+            if query.is_empty() {
+                return Err(Failure::usage("empty query"));
+            }
+            match resolve(config, reporter, query, source, no_cache)? {
+                Resolved::Remote(remote) => remote,
+                Resolved::Local(track) => {
+                    return Err(Failure::new(
+                        EXIT_NO_MATCH,
+                        format!("already in the local library: {}", track.path),
+                    ));
+                }
+            }
+        }
+        None => current_remote()?,
     };
 
-    Ok(QueueTrack {
-        title: remote.title,
-        artist: remote.channel,
-        album: String::new(),
-        duration_ms: remote.duration_ms,
-        path,
-        source: "youtube".to_string(),
-        url: Some(remote.url),
+    let dir = to
+        .map(|path| config::expand(&path.to_string_lossy()))
+        .unwrap_or_else(|| config.download_dir());
+    let saved = youtube::save(&remote, &dir).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    let path = saved.path.display().to_string();
+
+    reporter.emit(json!({
+        "event": "save",
+        "title": &remote.title,
+        "artist": &remote.channel,
+        "path": &path,
+        "created": saved.created,
+        "source": "youtube",
+    }));
+    if !reporter.is_json() {
+        let path = clean_line(&path);
+        if saved.created {
+            output::line(format!("Saved {path}"));
+        } else {
+            output::line(format!("Already saved: {path}"));
+        }
+    }
+    Ok(())
+}
+
+fn save_source(source: Source) -> Source {
+    match source {
+        Source::Auto => Source::Youtube,
+        other => other,
+    }
+}
+
+fn current_remote() -> Result<Remote, Failure> {
+    let response =
+        daemon::request(request("status")).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    if !response.ok {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            response
+                .error
+                .unwrap_or_else(|| "the daemon rejected the command".to_string()),
+        ));
+    }
+    let track = response
+        .status
+        .and_then(|status| status.track)
+        .ok_or_else(|| Failure::new(EXIT_NO_MATCH, "nothing is playing"))?;
+    if track.source != "youtube" {
+        return Err(Failure::new(
+            EXIT_NO_MATCH,
+            "the current track is already in the local library",
+        ));
+    }
+    let url = track
+        .url
+        .ok_or_else(|| Failure::new(EXIT_FAILURE, "the current track has no YouTube URL"))?;
+    let id = youtube::id_from_url(&url)
+        .ok_or_else(|| Failure::new(EXIT_FAILURE, "cannot read the current YouTube video id"))?;
+    Ok(Remote {
+        id,
+        title: track.title,
+        channel: track.artist,
+        duration_ms: track.duration_ms,
+        url,
     })
 }
 
@@ -698,6 +828,23 @@ mod tests {
         ));
         let cli = Cli::try_parse_from(["music-player", "play"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Play { query: None })));
+        let cli = Cli::try_parse_from(["music-player", "save"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Save {
+                query: None,
+                to: None
+            })
+        ));
+        let cli =
+            Cli::try_parse_from(["music-player", "save", "song", "--to", "/srv/music"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Save {
+                query: Some(query),
+                to: Some(to)
+            }) if query == "song" && to.as_path().to_str() == Some("/srv/music")
+        ));
         let cli = Cli::try_parse_from(["music-player", "seek", "1:20"]).unwrap();
         assert!(matches!(
             cli.command,
@@ -708,6 +855,13 @@ mod tests {
             cli.command,
             Some(Command::Seek { position }) if position == "-5"
         ));
+    }
+
+    #[test]
+    fn saving_defaults_to_youtube() {
+        assert_eq!(save_source(Source::Auto), Source::Youtube);
+        assert_eq!(save_source(Source::Local), Source::Local);
+        assert_eq!(save_source(Source::Youtube), Source::Youtube);
     }
 
     #[test]

@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
+use lofty::config::WriteOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::prelude::Accessor;
+use lofty::tag::Tag;
 use serde::Serialize;
 
 use crate::config;
@@ -141,6 +145,140 @@ fn ensure_decodable(path: PathBuf, dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(converted)
 }
 
+pub struct Saved {
+    pub path: PathBuf,
+    pub created: bool,
+}
+
+pub fn save(remote: &Remote, dir: &Path) -> Result<Saved> {
+    let source = fetch(remote)?;
+    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let dir =
+        fs::canonicalize(dir).with_context(|| format!("failed to resolve {}", dir.display()))?;
+
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|extension| PLAYABLE_EXTENSIONS.contains(&extension.as_str()))
+        .ok_or_else(|| anyhow!("downloaded audio has an unsupported format"))?;
+    let target = dir.join(format!("{}.{extension}", save_name(remote)));
+    if target.parent() != Some(dir.as_path()) {
+        bail!("refusing to save outside the target directory");
+    }
+
+    let created = install(&source, &target)?;
+    if created {
+        // Tags are cosmetic: the file name already carries artist and title for
+        // the index, so a tag failure must not lose the saved track.
+        let _ = write_tags(&target, &remote.title, &remote.channel);
+    }
+    Ok(Saved {
+        path: target,
+        created,
+    })
+}
+
+fn install(source: &Path, target: &Path) -> Result<bool> {
+    if is_saved(target) {
+        return Ok(false);
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("save target has no parent directory"))?;
+    let temp = parent.join(format!(".music-player-{}.tmp", std::process::id()));
+    if let Err(error) = fs::copy(source, &temp) {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("failed to copy {}", source.display()));
+    }
+    if let Err(error) = fs::rename(&temp, target) {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("failed to create {}", target.display()));
+    }
+    Ok(true)
+}
+
+fn is_saved(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+fn write_tags(path: &Path, title: &str, artist: &str) -> Result<()> {
+    let mut tagged = lofty::read_from_path(path)?;
+    if tagged.primary_tag().is_none() {
+        let tag_type = tagged.primary_tag_type();
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    let tag = tagged
+        .primary_tag_mut()
+        .ok_or_else(|| anyhow!("cannot create an audio tag"))?;
+    if !title.is_empty() {
+        tag.set_title(title.to_string());
+    }
+    if !artist.is_empty() {
+        tag.set_artist(artist.to_string());
+    }
+    tagged.save_to_path(path, WriteOptions::default())?;
+    Ok(())
+}
+
+fn save_name(remote: &Remote) -> String {
+    let title = sanitize_component(&remote.title);
+    let artist = sanitize_component(&remote.channel);
+    let stem = if artist.is_empty() || title.is_empty() {
+        if title.is_empty() { artist } else { title }
+    } else {
+        format!("{artist} - {title}")
+    };
+    let stem: String = stem.chars().take(160).collect();
+    let stem = stem.trim_matches(|character: char| character == ' ' || character == '.');
+    if stem.is_empty() {
+        remote.id.clone()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn sanitize_component(value: &str) -> String {
+    let mut cleaned = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for character in value.chars() {
+        let character = if character.is_control()
+            || matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ) {
+            ' '
+        } else {
+            character
+        };
+        if character.is_whitespace() {
+            pending_space = !cleaned.is_empty();
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(character);
+    }
+    cleaned
+        .trim_matches(|character: char| character == ' ' || character == '.')
+        .chars()
+        .take(80)
+        .collect::<String>()
+        .trim_end_matches([' ', '.'])
+        .to_string()
+}
+
+pub fn id_from_url(url: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    let id = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("v="))
+        .filter(|id| valid_id(id))?;
+    Some(id.to_string())
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -219,6 +357,76 @@ fn stderr_tail(stderr: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_saved_tracks_from_artist_and_title() {
+        let first = remote("Live/Take", "AC/DC: 1979");
+        assert_eq!(save_name(&first), "AC DC 1979 - Live Take");
+
+        let control = remote("safe\u{1b}[31m", "artist\nname");
+        assert!(!save_name(&control).chars().any(char::is_control));
+
+        let long = remote(&"t".repeat(500), &"a".repeat(500));
+        assert_eq!(save_name(&long).chars().count(), 160);
+    }
+
+    #[test]
+    fn saved_names_fall_back_to_the_video_id() {
+        let mut fallback = remote("", "");
+        assert_eq!(save_name(&fallback), "dQw4w9WgXcQ");
+        fallback.channel = "Artist".to_string();
+        assert_eq!(save_name(&fallback), "Artist");
+        fallback.channel = String::new();
+        fallback.title = "Title".to_string();
+        assert_eq!(save_name(&fallback), "Title");
+    }
+
+    #[test]
+    fn reads_video_ids_from_urls() {
+        assert_eq!(
+            id_from_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            id_from_url("https://www.youtube.com/watch?list=x&v=dQw4w9WgXcQ"),
+            Some("dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(id_from_url("https://www.youtube.com/watch?v=../evil"), None);
+        assert_eq!(id_from_url("https://www.youtube.com"), None);
+    }
+
+    #[test]
+    fn install_never_overwrites_an_existing_file() {
+        let root = std::env::temp_dir().join(format!(
+            "music-player-save-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.m4a");
+        fs::write(&source, b"new").unwrap();
+
+        let target = root.join("target.m4a");
+        fs::write(&target, b"old").unwrap();
+        assert!(!install(&source, &target).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+
+        let fresh = root.join("fresh.m4a");
+        assert!(install(&source, &fresh).unwrap());
+        assert_eq!(fs::read(&fresh).unwrap(), b"new");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn remote(title: &str, channel: &str) -> Remote {
+        Remote {
+            id: "dQw4w9WgXcQ".to_string(),
+            title: title.to_string(),
+            channel: channel.to_string(),
+            duration_ms: 0,
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+        }
+    }
 
     #[test]
     fn validates_ids_and_durations() {
