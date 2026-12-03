@@ -1,6 +1,6 @@
 # media-player
 
-A Rust CLI to play audio and video from local files or YouTube
+A Rust CLI to play audio, video, and radio from local files or the web
 
 ![media-player in a terminal](preview.png)
 

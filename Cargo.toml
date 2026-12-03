@@ -3,7 +3,7 @@ name = "media-player"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A Rust CLI to play audio and video from local files or YouTube"
+description = "A Rust CLI to play audio, video, and radio from local files or the web"
 license = "MIT"
 repository = "https://github.com/batusaribay/media-player"
 
