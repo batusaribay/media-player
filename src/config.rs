@@ -21,6 +21,8 @@ pub struct Library {
     pub roots: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_dir: Option<String>,
 }
 
 impl Default for Library {
@@ -28,6 +30,7 @@ impl Default for Library {
         Self {
             roots: vec!["~/Music".to_string()],
             download_dir: None,
+            video_dir: None,
         }
     }
 }
@@ -67,7 +70,19 @@ impl Config {
         let path = config_path();
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let legacy = legacy_config_path();
+                match std::fs::read_to_string(&legacy) {
+                    Ok(text) => text,
+                    Err(legacy_error) if legacy_error.kind() == ErrorKind::NotFound => {
+                        return Ok(Self::default());
+                    }
+                    Err(legacy_error) => {
+                        return Err(legacy_error)
+                            .with_context(|| format!("failed to read {}", legacy.display()));
+                    }
+                }
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to read {}", path.display()));
             }
@@ -93,6 +108,14 @@ impl Config {
         {
             anyhow::bail!("library.download_dir must not be empty");
         }
+        if self
+            .library
+            .video_dir
+            .as_deref()
+            .is_some_and(|dir| dir.trim().is_empty())
+        {
+            anyhow::bail!("library.video_dir must not be empty");
+        }
         Ok(())
     }
 
@@ -113,6 +136,14 @@ impl Config {
         }
     }
 
+    /// Where `save --video` puts downloaded videos.
+    pub fn video_dir(&self) -> PathBuf {
+        match self.library.video_dir.as_deref() {
+            Some(dir) => expand(dir),
+            None => expand("~/Videos"),
+        }
+    }
+
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "config_path": config_path().display().to_string(),
@@ -120,6 +151,7 @@ impl Config {
             "library": {
                 "roots": self.roots().iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                 "download_dir": self.download_dir().display().to_string(),
+                "video_dir": self.video_dir().display().to_string(),
             },
             "playback": {
                 "volume": self.playback.volume,
@@ -137,17 +169,25 @@ impl Config {
 }
 
 pub fn config_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("MUSIC_PLAYER_CONFIG") {
+    if let Some(path) =
+        std::env::var_os("MEDIA_PLAYER_CONFIG").or_else(|| std::env::var_os("MUSIC_PLAYER_CONFIG"))
+    {
         return PathBuf::from(path);
     }
+    config_base().join("media-player").join("config.toml")
+}
+
+fn legacy_config_path() -> PathBuf {
     config_base().join("music-player").join("config.toml")
 }
 
 pub fn cache_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("MUSIC_PLAYER_CACHE") {
+    if let Some(path) =
+        std::env::var_os("MEDIA_PLAYER_CACHE").or_else(|| std::env::var_os("MUSIC_PLAYER_CACHE"))
+    {
         return PathBuf::from(path);
     }
-    cache_base().join("music-player")
+    cache_base().join("media-player")
 }
 
 fn config_base() -> PathBuf {
@@ -199,7 +239,9 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.library.roots, vec!["~/Music"]);
         assert!(config.library.download_dir.is_none());
+        assert!(config.library.video_dir.is_none());
         assert_eq!(config.download_dir(), expand("~/Music"));
+        assert_eq!(config.video_dir(), expand("~/Videos"));
         assert!(config.network.enabled);
         assert_eq!(config.playback.volume, 1.0);
         assert!(config.validate().is_ok());

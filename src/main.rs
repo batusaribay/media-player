@@ -4,6 +4,7 @@ mod index;
 mod matcher;
 mod output;
 mod player;
+mod video;
 mod youtube;
 
 use std::path::PathBuf;
@@ -24,9 +25,9 @@ const EXIT_USAGE: u8 = 2;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "music-player",
+    name = "media-player",
     version,
-    about = "A Rust CLI to search and play music from a local library or YouTube",
+    about = "A Rust CLI to play audio and video from local files or YouTube",
     styles = clap::builder::Styles::plain(),
 )]
 struct Cli {
@@ -85,6 +86,20 @@ enum Command {
         /// Song name or search query.
         query: String,
     },
+    /// Watch a video in mpv, resuming where you stopped.
+    Watch {
+        /// Video URL or YouTube search query.
+        query: String,
+        /// Start position: 30, 1:20, or 1:02:03.
+        #[arg(long, value_name = "POS", allow_hyphen_values = true)]
+        from: Option<String>,
+        /// Do not resume from the last position.
+        #[arg(long)]
+        no_resume: bool,
+        /// Maximum video height, e.g. 720 or 1080.
+        #[arg(long, value_name = "HEIGHT", value_parser = parse_quality)]
+        quality: Option<u32>,
+    },
     /// Save a YouTube track to the local library.
     Save {
         /// Song name or search query. Defaults to the current YouTube track.
@@ -92,6 +107,9 @@ enum Command {
         /// Directory to save into. Defaults to library.download_dir.
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
+        /// Download the video instead of the audio.
+        #[arg(long)]
+        video: bool,
     },
     /// Manage the queue.
     Queue {
@@ -156,6 +174,17 @@ fn parse_volume(value: &str) -> std::result::Result<f32, String> {
     }
 }
 
+fn parse_quality(value: &str) -> std::result::Result<u32, String> {
+    let height = value
+        .parse::<u32>()
+        .map_err(|_| "must be a number such as 720".to_string())?;
+    if (144..=4320).contains(&height) {
+        Ok(height)
+    } else {
+        Err("must be between 144 and 4320".to_string())
+    }
+}
+
 struct Failure {
     code: u8,
     message: String,
@@ -194,7 +223,7 @@ fn main() -> ExitCode {
                     .to_string(),
                 );
             }
-            eprintln!("music-player: {}", clean_line(&failure.message));
+            eprintln!("media-player: {}", clean_line(&failure.message));
             ExitCode::from(failure.code)
         }
     }
@@ -257,11 +286,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
             cli.duration,
             cli.no_cache,
         ),
-        Some(Command::Save { query, to }) => save(
+        Some(Command::Watch {
+            query,
+            from,
+            no_resume,
+            quality,
+        }) => watch(&reporter, &query, from, !no_resume, quality),
+        Some(Command::Save { query, to, video }) => save(
             &config,
             &reporter,
             query.as_deref(),
             to,
+            video,
             cli.source,
             cli.no_cache,
         ),
@@ -578,11 +614,59 @@ fn resolve(
     Ok(Resolved::Remote(remote))
 }
 
+fn watch(
+    reporter: &Reporter,
+    query: &str,
+    start: Option<String>,
+    resume: bool,
+    quality: Option<u32>,
+) -> Result<(), Failure> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(Failure::usage("empty query"));
+    }
+
+    let (url, title) = if query.starts_with("http://") || query.starts_with("https://") {
+        (query.to_string(), String::new())
+    } else {
+        let remote = youtube::search(query, 1)
+            .map_err(|error| contextual(EXIT_FAILURE, error))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                Failure::new(EXIT_NO_MATCH, format!("no YouTube match for \"{query}\""))
+            })?;
+        (remote.url, remote.title)
+    };
+
+    let options = video::WatchOptions {
+        start,
+        resume,
+        quality,
+        watch_later: config::cache_dir().join("watch_later"),
+    };
+
+    reporter.emit(json!({
+        "event": "watch",
+        "url": &url,
+        "title": &title,
+        "resume": resume,
+        "quality": quality,
+    }));
+    if !reporter.is_json() {
+        let label = if title.is_empty() { &url } else { &title };
+        reporter.note(&format!("Watching {label} with mpv"));
+    }
+
+    video::play(&url, &options).map_err(|error| contextual(EXIT_FAILURE, error))
+}
+
 fn save(
     config: &Config,
     reporter: &Reporter,
     query: Option<&str>,
     to: Option<PathBuf>,
+    video: bool,
     source: Source,
     no_cache: bool,
 ) -> Result<(), Failure> {
@@ -610,12 +694,24 @@ fn save(
 
     let dir = to
         .map(|path| config::expand(&path.to_string_lossy()))
-        .unwrap_or_else(|| config.download_dir());
-    let saved = youtube::save(&remote, &dir).map_err(|error| contextual(EXIT_FAILURE, error))?;
+        .unwrap_or_else(|| {
+            if video {
+                config.video_dir()
+            } else {
+                config.download_dir()
+            }
+        });
+    let saved = if video {
+        youtube::save_video(&remote, &dir)
+    } else {
+        youtube::save(&remote, &dir)
+    }
+    .map_err(|error| contextual(EXIT_FAILURE, error))?;
     let path = saved.path.display().to_string();
 
     reporter.emit(json!({
         "event": "save",
+        "kind": if video { "video" } else { "audio" },
         "title": &remote.title,
         "artist": &remote.channel,
         "path": &path,
@@ -807,50 +903,77 @@ mod tests {
         assert!(parse_volume("inf").is_err());
         assert!(parse_volume("-0.1").is_err());
         assert!(parse_volume("1.1").is_err());
-        assert!(Cli::try_parse_from(["music-player", "--volume", "NaN", "song"]).is_err());
+        assert!(Cli::try_parse_from(["media-player", "--volume", "NaN", "song"]).is_err());
     }
 
     #[test]
     fn parses_daemon_commands() {
-        let cli = Cli::try_parse_from(["music-player", "queue", "add", "song"]).unwrap();
+        let cli = Cli::try_parse_from(["media-player", "queue", "add", "song"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Queue {
                 command: QueueCommand::Add { .. }
             })
         ));
-        let cli = Cli::try_parse_from(["music-player", "loop", "queue"]).unwrap();
+        let cli = Cli::try_parse_from(["media-player", "loop", "queue"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Loop {
                 mode: Some(LoopMode::Queue)
             })
         ));
-        let cli = Cli::try_parse_from(["music-player", "play"]).unwrap();
+        let cli = Cli::try_parse_from(["media-player", "play"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Play { query: None })));
-        let cli = Cli::try_parse_from(["music-player", "save"]).unwrap();
+        let cli = Cli::try_parse_from(["media-player", "save"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Save {
                 query: None,
-                to: None
+                to: None,
+                video: false,
             })
         ));
         let cli =
-            Cli::try_parse_from(["music-player", "save", "song", "--to", "/srv/music"]).unwrap();
+            Cli::try_parse_from(["media-player", "save", "song", "--to", "/srv/music"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Save {
                 query: Some(query),
-                to: Some(to)
+                to: Some(to),
+                video: false,
             }) if query == "song" && to.as_path().to_str() == Some("/srv/music")
         ));
-        let cli = Cli::try_parse_from(["music-player", "seek", "1:20"]).unwrap();
+        let cli = Cli::try_parse_from(["media-player", "save", "clip", "--video"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Save { video: true, .. })
+        ));
+        let cli = Cli::try_parse_from([
+            "media-player",
+            "watch",
+            "a video",
+            "--from",
+            "1:20",
+            "--quality",
+            "720",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Watch {
+                from: Some(from),
+                quality: Some(720),
+                no_resume: false,
+                ..
+            }) if from == "1:20"
+        ));
+        assert!(Cli::try_parse_from(["media-player", "watch", "x", "--quality", "1"]).is_err());
+        let cli = Cli::try_parse_from(["media-player", "seek", "1:20"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Seek { position }) if position == "1:20"
         ));
-        let cli = Cli::try_parse_from(["music-player", "seek", "-5"]).unwrap();
+        let cli = Cli::try_parse_from(["media-player", "seek", "-5"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Seek { position }) if position == "-5"
@@ -862,6 +985,14 @@ mod tests {
         assert_eq!(save_source(Source::Auto), Source::Youtube);
         assert_eq!(save_source(Source::Local), Source::Local);
         assert_eq!(save_source(Source::Youtube), Source::Youtube);
+    }
+
+    #[test]
+    fn validates_quality_heights() {
+        assert_eq!(parse_quality("720").unwrap(), 720);
+        assert!(parse_quality("1").is_err());
+        assert!(parse_quality("4321").is_err());
+        assert!(parse_quality("high").is_err());
     }
 
     #[test]

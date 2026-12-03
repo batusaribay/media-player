@@ -179,6 +179,67 @@ pub fn save(remote: &Remote, dir: &Path) -> Result<Saved> {
     })
 }
 
+const VIDEO_EXTENSIONS: [&str; 4] = ["mp4", "mkv", "webm", "mov"];
+
+/// Download the video with yt-dlp, merging the best video and audio streams.
+pub fn save_video(remote: &Remote, dir: &Path) -> Result<Saved> {
+    if !valid_id(&remote.id) {
+        bail!("yt-dlp returned an invalid video id");
+    }
+    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let dir =
+        fs::canonicalize(dir).with_context(|| format!("failed to resolve {}", dir.display()))?;
+    let name = save_name(remote);
+
+    for extension in VIDEO_EXTENSIONS {
+        let target = dir.join(format!("{name}.{extension}"));
+        if is_saved(&target) {
+            return Ok(Saved {
+                path: target,
+                created: false,
+            });
+        }
+    }
+
+    let template = dir.join(format!("{name}.%(ext)s"));
+    let output = Command::new("yt-dlp")
+        .args([
+            "-f",
+            "bestvideo*+bestaudio/best",
+            "--merge-output-format",
+            "mp4",
+            "--no-playlist",
+            "--no-warnings",
+            "--no-progress",
+            "-o",
+        ])
+        .arg(&template)
+        .arg(&remote.url)
+        .output()
+        .with_context(|| "failed to run yt-dlp, install it to download video")?;
+    if !output.status.success() {
+        bail!(
+            "yt-dlp video download failed: {}",
+            stderr_tail(&output.stderr)
+        );
+    }
+
+    for extension in VIDEO_EXTENSIONS {
+        let target = dir.join(format!("{name}.{extension}"));
+        if is_saved(&target) {
+            let canonical = fs::canonicalize(&target).unwrap_or(target);
+            if canonical.parent() != Some(dir.as_path()) {
+                bail!("refusing to save outside the target directory");
+            }
+            return Ok(Saved {
+                path: canonical,
+                created: true,
+            });
+        }
+    }
+    bail!("yt-dlp finished but no video file was created")
+}
+
 fn install(source: &Path, target: &Path) -> Result<bool> {
     if is_saved(target) {
         return Ok(false);
@@ -186,7 +247,7 @@ fn install(source: &Path, target: &Path) -> Result<bool> {
     let parent = target
         .parent()
         .ok_or_else(|| anyhow!("save target has no parent directory"))?;
-    let temp = parent.join(format!(".music-player-{}.tmp", std::process::id()));
+    let temp = parent.join(format!(".media-player-{}.tmp", std::process::id()));
     if let Err(error) = fs::copy(source, &temp) {
         let _ = fs::remove_file(&temp);
         return Err(error).with_context(|| format!("failed to copy {}", source.display()));
@@ -398,7 +459,7 @@ mod tests {
     #[test]
     fn install_never_overwrites_an_existing_file() {
         let root = std::env::temp_dir().join(format!(
-            "music-player-save-test-{}-{:?}",
+            "media-player-save-test-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -443,7 +504,7 @@ mod tests {
     #[test]
     fn downloads_must_stay_in_the_cache_and_be_nonempty() {
         let root = std::env::temp_dir().join(format!(
-            "music-player-youtube-test-{}-{:?}",
+            "media-player-youtube-test-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

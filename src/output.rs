@@ -53,7 +53,7 @@ fn write(bytes: &[u8], newline: bool) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
         Err(error) => {
-            eprintln!("music-player: could not write output: {error}");
+            eprintln!("media-player: could not write output: {error}");
             std::process::exit(1);
         }
     }

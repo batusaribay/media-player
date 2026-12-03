@@ -479,7 +479,7 @@ pub fn run() -> Result<()> {
         },
     )?;
 
-    eprintln!("music-player daemon: 127.0.0.1:{port}");
+    eprintln!("media-player daemon: 127.0.0.1:{port}");
     let mut daemon = Daemon::new(config.playback.volume, token);
 
     loop {
@@ -490,7 +490,7 @@ pub fn run() -> Result<()> {
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            Err(error) => eprintln!("music-player daemon: accept: {error}"),
+            Err(error) => eprintln!("media-player daemon: accept: {error}"),
         }
 
         if daemon.active
@@ -500,7 +500,7 @@ pub fn run() -> Result<()> {
                 .is_some_and(|playback| playback.empty())
             && let Err(error) = daemon.ended()
         {
-            eprintln!("music-player daemon: {error:#}");
+            eprintln!("media-player daemon: {error:#}");
             daemon.active = false;
         }
 
@@ -684,7 +684,7 @@ fn can_connect(port: u16) -> bool {
 }
 
 fn spawn_daemon() -> Result<()> {
-    let executable = std::env::current_exe().context("cannot find the music-player executable")?;
+    let executable = std::env::current_exe().context("cannot find the media-player executable")?;
     let mut command = Command::new(executable);
     command
         .arg("daemon")

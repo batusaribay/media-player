@@ -1,9 +1,9 @@
 [package]
-name = "music-player"
-version = "0.1.1"
+name = "media-player"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A Rust CLI to search and play music from a local library or YouTube"
+description = "A Rust CLI to play audio and video from local files or YouTube"
 license = "MIT"
 repository = "https://github.com/batusaribay/music-player"
 
