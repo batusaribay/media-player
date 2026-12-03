@@ -40,6 +40,7 @@ Commands:
   play      Play the best match, or resume when no query is given
   search    List ranked matches without playing
   youtube   Play from YouTube only
+  radio     Play an internet radio stream or a configured station
   save      Save a YouTube track or video to the local library
   queue     Manage the queue
   pause     Pause playback
@@ -69,6 +70,10 @@ Options:
 
 ```bash
 media-player "bohemian rhapsody"
+media-player search "lofi live stream"
+media-player radio groove
+media-player radio https://ice1.somafm.com/groovesalad-128-mp3
+media-player radio --list
 media-player play --video "a video essay"
 media-player play --video https://www.youtube.com/watch?v=... --quality 720
 media-player play --video "a long talk" --from 12:30
@@ -90,6 +95,9 @@ media-player quit
 
 * `play` replaces the queue with the best match. `queue add` appends; if
   nothing is playing, it starts playback.
+* `search` with `--source auto` shows both local and YouTube results, putting a
+  confident local match first and otherwise leading with YouTube, so a loose
+  local file cannot hide live streams or remote matches.
 * `save` downloads the best YouTube match into `library.download_dir` as
   `Artist - Title.m4a`, writes title and artist tags, and leaves the file
   where `scan` will index it. `save --video` writes a merged video into
@@ -97,9 +105,12 @@ media-player quit
   track does not block saving a variant; pass `--source local` to check the
   library instead. Passing no query saves the current YouTube track. Saving
   the same name twice keeps the existing file.
-* `play --video` accepts a URL or a search query. It resumes from the last position by
-  default; `--no-resume` starts from the beginning and `--from` starts at a
-  given time.
+* `play --video` accepts a URL or a search query. It resumes from the last
+  position by default; `--no-resume` starts from the beginning and `--from`
+  starts at a given time.
+* `radio` plays an Icecast, Shoutcast, HLS, or YouTube live URL through mpv in
+  audio-only mode. Named stations come from the config; `--list` prints them.
+  A live stream has no seek or resume.
 * `seek` accepts seconds, `mm:ss`, or `hh:mm:ss`, and relative forms such as
   `+10` or `-5`. It moves inside the current track without changing tracks.
 * `loop` accepts `off`, `track`, or `queue`. `loop queue` repeats the whole
@@ -133,6 +144,14 @@ volume = 1.0
 [network]
 enabled = true
 fallback_threshold = 0.55
+
+[[radio]]
+name = "groove"
+url = "https://ice1.somafm.com/groovesalad-128-mp3"
+
+[[radio]]
+name = "lofi"
+url = "https://www.youtube.com/watch?v=jfKfPfyJRdk"
 ```
 
 `download_dir` defaults to the first entry of `roots`, and `video_dir`
@@ -140,9 +159,9 @@ defaults to `~/Videos`.
 
 ## Installation
 
-**Requirements:** Rust 1.88+, `git`, `yt-dlp`, `ffmpeg`, mpv for `play --video`, and
-on Linux a working ALSA installation. `yt-dlp` is required for YouTube, not for
-local playback.
+**Requirements:** Rust 1.88+, `git`, `yt-dlp`, `ffmpeg`, mpv for `play --video`
+and `radio`, and on Linux a working ALSA installation. `yt-dlp` is required for
+YouTube, not for local playback.
 
 ```bash
 cargo install --git https://github.com/batusaribay/media-player.git --locked

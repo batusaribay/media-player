@@ -108,6 +108,14 @@ enum Command {
         /// Song name or search query.
         query: String,
     },
+    /// Play an internet radio stream or a configured station.
+    Radio {
+        /// Station name from the config, or a stream URL.
+        station: Option<String>,
+        /// List configured stations.
+        #[arg(long)]
+        list: bool,
+    },
     /// Save a YouTube track to the local library.
     Save {
         /// Song name or search query. Defaults to the current YouTube track.
@@ -314,6 +322,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
             cli.duration,
             cli.no_cache,
         ),
+        Some(Command::Radio { station, list }) => {
+            radio(&config, &reporter, station.as_deref(), list, cli.volume)
+        }
         Some(Command::Save { query, to, video }) => save(
             &config,
             &reporter,
@@ -413,62 +424,85 @@ fn search(
     let limit = limit.max(1);
     let remote_allowed =
         matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled);
+    let local_allowed = matches!(source, Source::Auto | Source::Local);
 
-    if matches!(source, Source::Auto | Source::Local) {
+    let mut local_hits = Vec::new();
+    if local_allowed {
         let tracks = local_tracks(config, no_cache)?;
-        let ranked = matcher::rank(tracks, query);
-        if !ranked.is_empty() {
-            let results: Vec<serde_json::Value> = ranked
-                .iter()
-                .take(limit)
-                .enumerate()
-                .map(|(position, hit)| {
-                    json!({
-                        "rank": position + 1,
-                        "score": hit.score,
-                        "title": &hit.track.title,
-                        "artist": &hit.track.artist,
-                        "album": &hit.track.album,
-                        "duration_ms": hit.track.duration_ms,
-                        "path": &hit.track.path,
-                        "source": "local",
-                    })
-                })
-                .collect();
-            reporter.emit(json!({
-                "event": "search",
-                "query": query,
-                "source": "local",
-                "results": results,
-            }));
-            if !reporter.is_json() {
-                for (position, hit) in ranked.iter().take(limit).enumerate() {
-                    output::line(format!(
-                        "{}. {}  {}",
-                        position + 1,
-                        describe(&hit.track),
-                        clean_line(&hit.track.path)
-                    ));
-                }
-            }
-            return Ok(());
+        local_hits = matcher::rank(tracks, query);
+    }
+    let confident = local_hits
+        .first()
+        .is_some_and(|hit| hit.score >= config.network.fallback_threshold);
+
+    let mut remote_hits = Vec::new();
+    let mut remote_error = None;
+    if remote_allowed {
+        match youtube::search(query, limit) {
+            Ok(results) => remote_hits = results,
+            Err(error) => remote_error = Some(error),
         }
     }
 
-    if remote_allowed {
-        let results =
-            youtube::search(query, limit).map_err(|error| contextual(EXIT_FAILURE, error))?;
-        if results.is_empty() {
-            return Err(Failure::new(
+    if local_hits.is_empty() && remote_hits.is_empty() {
+        return match remote_error {
+            Some(error) => Err(contextual(EXIT_FAILURE, error)),
+            None => Err(Failure::new(
                 EXIT_NO_MATCH,
-                format!("no YouTube match for \"{query}\""),
-            ));
-        }
-        reporter.emit(json!({
-            "event": "search",
-            "query": query,
-            "source": "youtube",
-            "results": results.iter().enumerate().map(|(position, remote)| json!({
+                format!("no match for \"{query}\""),
+            )),
+        };
+    }
+    if let Some(error) = &remote_error {
+        reporter.note(&format!(
+            "YouTube search failed, showing local results: {error:#}"
+        ));
+    }
+
+    enum Entry<'a> {
+        Local(&'a matcher::Ranked),
+        Remote(&'a youtube::Remote),
+    }
+
+    // A confident local match comes first; otherwise show YouTube first and
+    // keep local hits as a fallback, which is what makes a query like
+    // "lofi live stream" return the stream instead of one loose local file.
+    let mut entries = Vec::new();
+    if confident {
+        entries.extend(local_hits.iter().map(Entry::Local));
+        entries.extend(remote_hits.iter().map(Entry::Remote));
+    } else {
+        entries.extend(remote_hits.iter().map(Entry::Remote));
+        entries.extend(local_hits.iter().map(Entry::Local));
+    }
+    entries.truncate(limit);
+
+    let has_local = entries.iter().any(|entry| matches!(entry, Entry::Local(_)));
+    let has_remote = entries
+        .iter()
+        .any(|entry| matches!(entry, Entry::Remote(_)));
+    let source_label = match (has_local, has_remote) {
+        (true, true) => "mixed",
+        (true, false) => "local",
+        (false, true) => "youtube",
+        (false, false) => "none",
+    };
+
+    let results: Vec<serde_json::Value> = entries
+        .iter()
+        .enumerate()
+        .map(|(position, entry)| match entry {
+            Entry::Local(hit) => json!({
+                "rank": position + 1,
+                "score": hit.score,
+                "title": &hit.track.title,
+                "artist": &hit.track.artist,
+                "album": &hit.track.album,
+                "duration_ms": hit.track.duration_ms,
+                "path": &hit.track.path,
+                "source": "local",
+            }),
+            Entry::Remote(remote) => json!({
                 "rank": position + 1,
                 "title": &remote.title,
                 "artist": &remote.channel,
@@ -476,26 +510,36 @@ fn search(
                 "url": &remote.url,
                 "id": &remote.id,
                 "source": "youtube",
-            })).collect::<Vec<_>>(),
-        }));
-        if !reporter.is_json() {
-            for (position, remote) in results.iter().enumerate() {
-                output::line(format!(
+            }),
+        })
+        .collect();
+    reporter.emit(json!({
+        "event": "search",
+        "query": query,
+        "source": source_label,
+        "results": results,
+    }));
+
+    if !reporter.is_json() {
+        for (position, entry) in entries.iter().enumerate() {
+            match entry {
+                Entry::Local(hit) => output::line(format!(
+                    "{}. {}  {}",
+                    position + 1,
+                    describe(&hit.track),
+                    clean_line(&hit.track.path)
+                )),
+                Entry::Remote(remote) => output::line(format!(
                     "{}. {}  {}  {}",
                     position + 1,
                     clean_line(&remote.title),
                     format_duration(remote.duration_ms),
                     clean_line(&remote.url)
-                ));
+                )),
             }
         }
-        return Ok(());
     }
-
-    Err(Failure::new(
-        EXIT_NO_MATCH,
-        format!("no match for \"{query}\""),
-    ))
+    Ok(())
 }
 
 fn play_query(
@@ -634,6 +678,63 @@ fn resolve(
         .next()
         .ok_or_else(|| Failure::new(EXIT_NO_MATCH, format!("no YouTube match for \"{query}\"")))?;
     Ok(Resolved::Remote(remote))
+}
+
+fn radio(
+    config: &Config,
+    reporter: &Reporter,
+    station: Option<&str>,
+    list: bool,
+    volume: Option<f32>,
+) -> Result<(), Failure> {
+    if list {
+        if reporter.is_json() {
+            let stations: Vec<_> = config
+                .radio
+                .iter()
+                .map(|station| serde_json::json!({"name": station.name, "url": station.url}))
+                .collect();
+            reporter.emit(serde_json::json!({
+                "event": "radio_list",
+                "stations": stations,
+            }));
+        } else if config.radio.is_empty() {
+            output::line("No radio stations configured.");
+        } else {
+            for station in &config.radio {
+                output::line(format!("{}  {}", clean_line(&station.name), station.url));
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(station) = station else {
+        return Err(Failure::usage(
+            "radio needs a station name or URL; run `media-player radio --list`",
+        ));
+    };
+    let station = station.trim();
+    let (name, url) = if let Some(saved) = config.station(station) {
+        (saved.name.clone(), saved.url.clone())
+    } else if station.starts_with("http://") || station.starts_with("https://") {
+        (String::new(), station.to_string())
+    } else {
+        return Err(Failure::new(
+            EXIT_NO_MATCH,
+            format!("no radio station named \"{station}\"; run `media-player radio --list`"),
+        ));
+    };
+
+    reporter.emit(serde_json::json!({
+        "event": "radio",
+        "station": &name,
+        "url": &url,
+    }));
+    if !reporter.is_json() {
+        let label = if name.is_empty() { &url } else { &name };
+        reporter.note(&format!("Playing {label} with mpv"));
+    }
+    video::play_radio(&url, volume).map_err(|error| contextual(EXIT_FAILURE, error))
 }
 
 fn play_video(
@@ -1015,6 +1116,19 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Seek { position }) if position == "-5"
+        ));
+        let cli = Cli::try_parse_from(["media-player", "radio", "groove"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Radio {
+                station: Some(station),
+                list: false,
+            }) if station == "groove"
+        ));
+        let cli = Cli::try_parse_from(["media-player", "radio", "--list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Radio { list: true, .. })
         ));
     }
 

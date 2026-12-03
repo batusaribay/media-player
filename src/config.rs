@@ -13,6 +13,14 @@ pub struct Config {
     pub library: Library,
     pub playback: Playback,
     pub network: Network,
+    pub radio: Vec<Station>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Station {
+    pub name: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +124,19 @@ impl Config {
         {
             anyhow::bail!("library.video_dir must not be empty");
         }
+        let mut seen = std::collections::HashSet::new();
+        for station in &self.radio {
+            let name = station.name.trim();
+            if name.is_empty() {
+                anyhow::bail!("every radio station needs a name");
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                anyhow::bail!("duplicate radio station '{name}'");
+            }
+            if !(station.url.starts_with("https://") || station.url.starts_with("http://")) {
+                anyhow::bail!("radio station '{name}' needs an http or https URL");
+            }
+        }
         Ok(())
     }
 
@@ -144,6 +165,12 @@ impl Config {
         }
     }
 
+    pub fn station(&self, name: &str) -> Option<&Station> {
+        self.radio
+            .iter()
+            .find(|station| station.name.eq_ignore_ascii_case(name.trim()))
+    }
+
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "config_path": config_path().display().to_string(),
@@ -160,6 +187,9 @@ impl Config {
                 "enabled": self.network.enabled,
                 "fallback_threshold": (self.network.fallback_threshold as f64 * 100.0).round() / 100.0,
             },
+            "radio": self.radio.iter().map(|station| {
+                serde_json::json!({"name": station.name, "url": station.url})
+            }).collect::<Vec<_>>(),
         })
     }
 
@@ -252,6 +282,27 @@ mod tests {
         assert!(toml::from_str::<Config>("[libary]\nroots = []").is_err());
         assert!(toml::from_str::<Config>("[playback]\nvolum = 0.5").is_err());
         assert!(toml::from_str::<Config>("[network]\nenable = false").is_err());
+    }
+
+    #[test]
+    fn parses_radio_stations() {
+        let config: Config =
+            toml::from_str("[[radio]]\nname = \"groove\"\nurl = \"https://example.com/stream\"\n")
+                .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.station("GROOVE").map(|station| station.url.as_str()),
+            Some("https://example.com/stream")
+        );
+
+        for source in [
+            "[[radio]]\nname = \"\"\nurl = \"https://example.com\"\n",
+            "[[radio]]\nname = \"a\"\nurl = \"ftp://example.com\"\n",
+            "[[radio]]\nname = \"a\"\nurl = \"https://example.com\"\n[[radio]]\nname = \"A\"\nurl = \"https://example.com\"\n",
+        ] {
+            let config: Config = toml::from_str(source).unwrap();
+            assert!(config.validate().is_err(), "{source}");
+        }
     }
 
     #[test]
