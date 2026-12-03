@@ -9,7 +9,7 @@ A Rust CLI to play audio and video from local files or YouTube
 A player is not a one-shot command. This one keeps a small daemon in the
 background, so `media-player play` returns immediately and the music keeps
 going. The queue, loop mode, and volume stay in the daemon; the CLI stays
-scriptable and works from any terminal. `watch` hands video to mpv, which keeps
+scriptable and works from any terminal. `play --video` hands video to mpv, which keeps
 its own resume positions.
 
 ## How it works
@@ -24,7 +24,7 @@ its own resume positions.
 4. The daemon holds the queue, loop mode, and volume. `next`, `pause`, `queue
    add`, and `loop` operate on it. It starts on first use and exits with
    `quit`.
-5. `watch` resolves a URL or the best YouTube match and runs mpv with a private
+5. `play --video` resolves a URL or the best YouTube match and runs mpv with a private
    watch-later directory, so closing the window resumes where you stopped next
    time.
 6. The index cache, downloaded audio, video resume state, and daemon state live
@@ -40,7 +40,6 @@ Commands:
   play      Play the best match, or resume when no query is given
   search    List ranked matches without playing
   youtube   Play from YouTube only
-  watch     Watch a video in mpv, resuming where you stopped
   save      Save a YouTube track or video to the local library
   queue     Manage the queue
   pause     Pause playback
@@ -70,9 +69,9 @@ Options:
 
 ```bash
 media-player "bohemian rhapsody"
-media-player watch "a video essay"
-media-player watch https://www.youtube.com/watch?v=... --quality 720
-media-player watch "a long talk" --from 12:30
+media-player play --video "a video essay"
+media-player play --video https://www.youtube.com/watch?v=... --quality 720
+media-player play --video "a long talk" --from 12:30
 media-player save "kind of blue"
 media-player save --video "a documentary"
 media-player save --to ~/Music/Jazz
@@ -98,7 +97,7 @@ media-player quit
   track does not block saving a variant; pass `--source local` to check the
   library instead. Passing no query saves the current YouTube track. Saving
   the same name twice keeps the existing file.
-* `watch` accepts a URL or a search query. It resumes from the last position by
+* `play --video` accepts a URL or a search query. It resumes from the last position by
   default; `--no-resume` starts from the beginning and `--from` starts at a
   given time.
 * `seek` accepts seconds, `mm:ss`, or `hh:mm:ss`, and relative forms such as
@@ -141,12 +140,12 @@ defaults to `~/Videos`.
 
 ## Installation
 
-**Requirements:** Rust 1.88+, `git`, `yt-dlp`, `ffmpeg`, mpv for `watch`, and
+**Requirements:** Rust 1.88+, `git`, `yt-dlp`, `ffmpeg`, mpv for `play --video`, and
 on Linux a working ALSA installation. `yt-dlp` is required for YouTube, not for
 local playback.
 
 ```bash
-cargo install --git https://github.com/batusaribay/music-player.git --locked
+cargo install --git https://github.com/batusaribay/media-player.git --locked
 ```
 
 ## License

@@ -7,6 +7,7 @@ pub struct WatchOptions {
     pub start: Option<String>,
     pub resume: bool,
     pub quality: Option<u32>,
+    pub volume: Option<f32>,
     pub watch_later: PathBuf,
 }
 
@@ -32,6 +33,9 @@ pub fn mpv_args(url: &str, options: &WatchOptions) -> Vec<String> {
         args.push(format!(
             "--ytdl-format=bestvideo[height<=?{quality}]+bestaudio/best"
         ));
+    }
+    if let Some(volume) = options.volume {
+        args.push(format!("--volume={}", (volume * 100.0).round() as u32));
     }
     args.push(url.to_string());
     args
@@ -59,6 +63,7 @@ mod tests {
             start: None,
             resume,
             quality: None,
+            volume: None,
             watch_later: PathBuf::from("/tmp/media-player/watch_later"),
         }
     }
@@ -82,12 +87,14 @@ mod tests {
     }
 
     #[test]
-    fn start_and_quality_are_passed_to_mpv() {
+    fn start_quality_and_volume_are_passed_to_mpv() {
         let mut watch = options(true);
         watch.start = Some("12:30".to_string());
         watch.quality = Some(720);
+        watch.volume = Some(0.6);
         let args = mpv_args("https://example.com/v", &watch);
         assert!(args.contains(&"--start=12:30".to_string()));
         assert!(args.iter().any(|arg| arg.contains("height<=?720")));
+        assert!(args.contains(&"--volume=60".to_string()));
     }
 }

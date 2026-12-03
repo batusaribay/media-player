@@ -1,11 +1,11 @@
 [package]
 name = "media-player"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A Rust CLI to play audio and video from local files or YouTube"
 license = "MIT"
-repository = "https://github.com/batusaribay/music-player"
+repository = "https://github.com/batusaribay/media-player"
 
 [dependencies]
 anyhow = "1.0.104"

@@ -73,8 +73,30 @@ enum Source {
 enum Command {
     /// Play the best match, or resume when no query is given.
     Play {
-        /// Song name or search query.
+        /// Song name, video URL, or search query.
         query: Option<String>,
+        /// Play a video in mpv instead of audio.
+        #[arg(long)]
+        video: bool,
+        /// Start position for video: 30, 1:20, or 1:02:03.
+        #[arg(
+            long,
+            value_name = "POS",
+            requires = "video",
+            allow_hyphen_values = true
+        )]
+        from: Option<String>,
+        /// Do not resume video from the last position.
+        #[arg(long, requires = "video")]
+        no_resume: bool,
+        /// Maximum video height, e.g. 720 or 1080.
+        #[arg(
+            long,
+            value_name = "HEIGHT",
+            requires = "video",
+            value_parser = parse_quality
+        )]
+        quality: Option<u32>,
     },
     /// List ranked matches without playing.
     Search {
@@ -85,20 +107,6 @@ enum Command {
     Youtube {
         /// Song name or search query.
         query: String,
-    },
-    /// Watch a video in mpv, resuming where you stopped.
-    Watch {
-        /// Video URL or YouTube search query.
-        query: String,
-        /// Start position: 30, 1:20, or 1:02:03.
-        #[arg(long, value_name = "POS", allow_hyphen_values = true)]
-        from: Option<String>,
-        /// Do not resume from the last position.
-        #[arg(long)]
-        no_resume: bool,
-        /// Maximum video height, e.g. 720 or 1080.
-        #[arg(long, value_name = "HEIGHT", value_parser = parse_quality)]
-        quality: Option<u32>,
     },
     /// Save a YouTube track to the local library.
     Save {
@@ -260,23 +268,43 @@ fn run(cli: Cli) -> Result<(), Failure> {
             cli.limit,
             cli.no_cache,
         ),
-        Some(Command::Play { query }) => match query {
-            Some(query) => play_query(
-                &config,
-                &reporter,
-                &query,
-                cli.source,
-                cli.volume,
-                cli.duration,
-                cli.no_cache,
-            ),
-            None => {
+        Some(Command::Play {
+            query,
+            video,
+            from,
+            no_resume,
+            quality,
+        }) => {
+            if video {
+                let Some(query) = query.as_deref() else {
+                    return Err(Failure::usage("--video needs a query or URL"));
+                };
                 if cli.duration {
-                    return Err(Failure::usage("--duration needs a query"));
+                    return Err(Failure::usage("--duration does not apply to video"));
                 }
-                send(&reporter, request("resume"))
+                if cli.source == Source::Local {
+                    return Err(Failure::usage("--source local does not apply to video"));
+                }
+                return play_video(&reporter, query, from, !no_resume, quality, cli.volume);
             }
-        },
+            match query {
+                Some(query) => play_query(
+                    &config,
+                    &reporter,
+                    &query,
+                    cli.source,
+                    cli.volume,
+                    cli.duration,
+                    cli.no_cache,
+                ),
+                None => {
+                    if cli.duration {
+                        return Err(Failure::usage("--duration needs a query"));
+                    }
+                    send(&reporter, request("resume"))
+                }
+            }
+        }
         Some(Command::Youtube { query }) => play_query(
             &config,
             &reporter,
@@ -286,12 +314,6 @@ fn run(cli: Cli) -> Result<(), Failure> {
             cli.duration,
             cli.no_cache,
         ),
-        Some(Command::Watch {
-            query,
-            from,
-            no_resume,
-            quality,
-        }) => watch(&reporter, &query, from, !no_resume, quality),
         Some(Command::Save { query, to, video }) => save(
             &config,
             &reporter,
@@ -614,12 +636,13 @@ fn resolve(
     Ok(Resolved::Remote(remote))
 }
 
-fn watch(
+fn play_video(
     reporter: &Reporter,
     query: &str,
     start: Option<String>,
     resume: bool,
     quality: Option<u32>,
+    volume: Option<f32>,
 ) -> Result<(), Failure> {
     let query = query.trim();
     if query.is_empty() {
@@ -643,11 +666,13 @@ fn watch(
         start,
         resume,
         quality,
+        volume,
         watch_later: config::cache_dir().join("watch_later"),
     };
 
     reporter.emit(json!({
-        "event": "watch",
+        "event": "play",
+        "kind": "video",
         "url": &url,
         "title": &title,
         "resume": resume,
@@ -655,7 +680,7 @@ fn watch(
     }));
     if !reporter.is_json() {
         let label = if title.is_empty() { &url } else { &title };
-        reporter.note(&format!("Watching {label} with mpv"));
+        reporter.note(&format!("Playing {label} with mpv"));
     }
 
     video::play(&url, &options).map_err(|error| contextual(EXIT_FAILURE, error))
@@ -923,7 +948,14 @@ mod tests {
             })
         ));
         let cli = Cli::try_parse_from(["media-player", "play"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Play { query: None })));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Play {
+                query: None,
+                video: false,
+                ..
+            })
+        ));
         let cli = Cli::try_parse_from(["media-player", "save"]).unwrap();
         assert!(matches!(
             cli.command,
@@ -950,7 +982,8 @@ mod tests {
         ));
         let cli = Cli::try_parse_from([
             "media-player",
-            "watch",
+            "play",
+            "--video",
             "a video",
             "--from",
             "1:20",
@@ -960,14 +993,19 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Watch {
+            Some(Command::Play {
+                video: true,
                 from: Some(from),
                 quality: Some(720),
                 no_resume: false,
                 ..
             }) if from == "1:20"
         ));
-        assert!(Cli::try_parse_from(["media-player", "watch", "x", "--quality", "1"]).is_err());
+        assert!(
+            Cli::try_parse_from(["media-player", "play", "x", "--video", "--quality", "1"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["media-player", "play", "x", "--from", "1:00"]).is_err());
         let cli = Cli::try_parse_from(["media-player", "seek", "1:20"]).unwrap();
         assert!(matches!(
             cli.command,
