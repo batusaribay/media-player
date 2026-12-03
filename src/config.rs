@@ -8,7 +8,7 @@ pub const DEFAULT_VOLUME: f32 = 1.0;
 pub const DEFAULT_THRESHOLD: f32 = 0.55;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub library: Library,
     pub playback: Playback,
@@ -16,7 +16,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Library {
     pub roots: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,7 +33,7 @@ impl Default for Library {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Playback {
     pub volume: f32,
 }
@@ -47,7 +47,7 @@ impl Default for Playback {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Network {
     pub enabled: bool,
     pub fallback_threshold: f32,
@@ -203,6 +203,13 @@ mod tests {
         assert!(config.network.enabled);
         assert_eq!(config.playback.volume, 1.0);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn unknown_settings_are_rejected() {
+        assert!(toml::from_str::<Config>("[libary]\nroots = []").is_err());
+        assert!(toml::from_str::<Config>("[playback]\nvolum = 0.5").is_err());
+        assert!(toml::from_str::<Config>("[network]\nenable = false").is_err());
     }
 
     #[test]

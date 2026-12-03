@@ -57,10 +57,16 @@ pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
     files.sort();
     files.dedup();
 
+    // Track paths are stored as UTF-8 strings. Skip names that cannot be
+    // represented instead of caching a lossy path that cannot be opened.
+    let before_filter = files.len();
+    files.retain(|path| path.to_str().is_some());
+    let non_utf8 = before_filter - files.len();
+
     let mut tracks = Vec::with_capacity(files.len());
     let mut probed = 0;
     let mut reused = 0;
-    let mut skipped = 0;
+    let mut skipped = non_utf8;
 
     for path in files {
         let key = path.to_string_lossy().into_owned();
@@ -92,7 +98,9 @@ pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
     tracks.sort_by(|a, b| a.path.cmp(&b.path));
 
     if use_cache && (cached_len != tracks.len() || probed > 0) {
-        write_cache(&cache_path, &tracks)?;
+        // The index cache is an optimisation: a read-only or full cache
+        // directory must not stop playback or search.
+        let _ = write_cache(&cache_path, &tracks);
     }
 
     Ok(Scan {
@@ -105,19 +113,33 @@ pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
 }
 
 fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+    let mut seen = std::collections::HashSet::new();
+    walk_inner(dir, files, &mut seen);
+}
+
+fn walk_inner(dir: &Path, files: &mut Vec<PathBuf>, seen: &mut std::collections::HashSet<PathBuf>) {
+    // Follow directory symlinks, but visit each real directory once so a link
+    // cycle cannot hang the scan.
+    let Ok(canonical) = fs::canonicalize(dir) else {
+        return;
+    };
+    if !seen.insert(canonical) {
+        return;
+    }
+
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+        let Ok(metadata) = fs::metadata(&path) else {
             continue;
         };
-        if file_type.is_dir() {
+        if metadata.is_dir() {
             if !is_hidden(&path) {
-                walk(&path, files);
+                walk_inner(&path, files, seen);
             }
-        } else if file_type.is_file() && has_audio_extension(&path) {
+        } else if metadata.is_file() && has_audio_extension(&path) {
             files.push(path);
         }
     }
@@ -164,9 +186,11 @@ fn probe(path: &Path, size: u64, mtime: u64) -> Track {
     artist = artist.trim().to_string();
     album = album.trim().to_string();
 
-    if title.is_empty() {
+    if title.is_empty() || artist.is_empty() {
         let (file_artist, file_title) = split_filename(path);
-        title = file_title;
+        if title.is_empty() {
+            title = file_title;
+        }
         if artist.is_empty() {
             artist = file_artist;
         }
@@ -201,8 +225,21 @@ fn strip_track_number(name: &str) -> &str {
     if digits == 0 {
         return trimmed;
     }
-    let rest = trimmed[digits..].trim_start_matches(['.', '-', '_', ' ']);
-    if rest.is_empty() { trimmed } else { rest }
+    let rest = &trimmed[digits..];
+    let after_space = rest.trim_start();
+    let after_separator = after_space.trim_start_matches(['.', '-', '_']);
+    let explicit_separator = after_separator.len() != after_space.len();
+    // Zero-padded numbers are almost always track numbers; a bare number is
+    // only a track number when an explicit separator follows. This keeps
+    // titles such as "7 Rings", "24K Magic", and "99 Luftballons".
+    let zero_padded = digits > 1 && trimmed.starts_with('0');
+    if explicit_separator || zero_padded {
+        let rest = after_separator.trim_start();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    trimmed
 }
 
 fn read_cache(path: &Path) -> Result<HashMap<String, Track>> {
@@ -251,6 +288,11 @@ mod tests {
         assert_eq!(strip_track_number("01 - Song"), "Song");
         assert_eq!(strip_track_number("7_Song"), "Song");
         assert_eq!(strip_track_number("2001"), "2001");
+        assert_eq!(strip_track_number("7 Rings"), "7 Rings");
+        assert_eq!(strip_track_number("24K Magic"), "24K Magic");
+        assert_eq!(strip_track_number("99 Luftballons"), "99 Luftballons");
+        assert_eq!(strip_track_number("07 Rings"), "Rings");
+        assert_eq!(strip_track_number("2 - Song"), "Song");
     }
 
     #[test]
