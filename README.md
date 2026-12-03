@@ -9,27 +9,26 @@ A Rust CLI to play audio, video, and radio from local files or the web
 A player is not a one-shot command. This one keeps a small daemon in the
 background, so `media-player play` returns immediately and the music keeps
 going. The queue, loop mode, and volume stay in the daemon; the CLI stays
-scriptable and works from any terminal. `play --video` hands video to mpv, which keeps
-its own resume positions.
+scriptable and works from any terminal. `play --video` hands video to mpv,
+which keeps its own resume positions.
 
 ## How it works
 
-1. The CLI resolves the query against the local index or YouTube and downloads
-   YouTube audio into the cache.
-2. `save` copies a downloaded track into the library with an
-   `Artist - Title` name and tags, so it plays offline like any local file.
-   `save --video` downloads a merged video with yt-dlp instead.
-3. Audio goes to a loopback daemon over a small JSON protocol. The daemon owns
-   rodio playback, so the command exits and the music continues.
-4. The daemon holds the queue, loop mode, and volume. `next`, `pause`, `queue
-   add`, and `loop` operate on it. It starts on first use and exits with
-   `quit`.
-5. `play --video` resolves a URL or the best YouTube match and runs mpv with a private
-   watch-later directory, so closing the window resumes where you stopped next
-   time.
-6. The index cache, downloaded audio, video resume state, and daemon state live
-   under the platform cache directory, `~/.cache/media-player` on Linux.
-7. Commands that return data support `--json`; diagnostics go to stderr.
+The CLI resolves the query against the local index or YouTube, then downloads
+YouTube audio into the cache. `save` copies a downloaded track into the library
+with an `Artist - Title` name and tags, so it plays offline like any local file;
+`save --video` downloads a merged video with yt-dlp instead.
+
+Audio goes to a loopback daemon over a small JSON protocol. The daemon owns
+rodio playback, the queue, loop mode, and volume, so the command exits and the
+music continues; `next`, `pause`, `queue add`, and `loop` operate on it. It
+starts on first use and exits with `quit`.
+
+`play --video` resolves a URL or the best YouTube match and runs mpv with a
+private watch-later directory, so closing the window resumes where you stopped
+next time. The index cache, downloaded audio, video resume state, and daemon
+state live under the platform cache directory, `~/.cache/media-player` on
+Linux. Commands that return data support `--json`; diagnostics go to stderr.
 
 ## Usage
 
@@ -93,37 +92,47 @@ media-player quit
 
 ## Notes
 
-* `play` replaces the queue with the best match. `queue add` appends; if
-  nothing is playing, it starts playback.
-* `search` with `--source auto` shows both local and YouTube results, putting a
-  confident local match first and otherwise leading with YouTube, so a loose
-  local file cannot hide live streams or remote matches.
-* `save` downloads the best YouTube match into `library.download_dir` as
-  `Artist - Title.m4a`, writes title and artist tags, and leaves the file
-  where `scan` will index it. `save --video` writes a merged video into
-  `library.video_dir` instead. Both always search YouTube, so a similar local
-  track does not block saving a variant; pass `--source local` to check the
-  library instead. Passing no query saves the current YouTube track. Saving
-  the same name twice keeps the existing file.
-* `play --video` accepts a URL or a search query. It resumes from the last
-  position by default; `--no-resume` starts from the beginning and `--from`
-  starts at a given time.
-* `radio` plays an Icecast, Shoutcast, HLS, or YouTube live URL through mpv in
-  audio-only mode. Named stations come from the config; `--list` prints them.
-  A live stream has no seek or resume.
-* `seek` accepts seconds, `mm:ss`, or `hh:mm:ss`, and relative forms such as
-  `+10` or `-5`. It moves inside the current track without changing tracks.
-* `loop` accepts `off`, `track`, or `queue`. `loop queue` repeats the whole
-  queue forever.
-* The daemon starts automatically on the first command that needs it. `daemon`
-  runs it in the foreground, `stop` stops playback, and `quit` exits the
-  daemon.
-* The audio queue is in memory. Quitting the daemon clears it. Video resume
-  positions are kept by mpv in the cache directory.
-* There is no autoplay or recommendation engine. The queue is what you add to
-  it.
-* The daemon listens only on loopback and requires the token in
-  `~/.cache/media-player/daemon.json`.
+`play` replaces the queue with the best match. `queue add` appends; if nothing
+is playing, it starts playback.
+
+`search` with `--source auto` shows both local and YouTube results, putting a
+confident local match first and otherwise leading with YouTube, so a loose local
+file cannot hide live streams or remote matches.
+
+`save` downloads the best YouTube match into `library.download_dir` as
+`Artist - Title.m4a`, writes title and artist tags, and leaves the file where
+`scan` will index it. `save --video` writes a merged video into
+`library.video_dir` instead. Both always search YouTube, so a similar local
+track does not block saving a variant; pass `--source local` to check the
+library instead. Passing no query saves the current YouTube track. Saving the
+same name twice keeps the existing file.
+
+`play --video` accepts a URL or a search query. It resumes from the last
+position by default; `--no-resume` starts from the beginning and `--from` starts
+at a given time.
+
+`radio` plays an Icecast, Shoutcast, HLS, or YouTube live URL through mpv in
+audio-only mode. Named stations come from the config; `--list` prints them. A
+live stream has no seek or resume.
+
+`seek` accepts seconds, `mm:ss`, or `hh:mm:ss`, and relative forms such as `+10`
+or `-5`. It moves inside the current track without changing tracks.
+
+`loop` accepts `off`, `track`, or `queue`. `loop queue` repeats the whole queue
+forever.
+
+The daemon starts automatically on the first command that needs it. `daemon`
+runs it in the foreground, `stop` stops playback, and `quit` exits the daemon.
+The audio queue is in memory, so quitting the daemon clears it; video resume
+positions are kept by mpv in the cache directory.
+
+There is no autoplay or recommendation engine. The queue is what you add to it.
+
+The daemon listens only on loopback and requires the token in
+`~/.cache/media-player/daemon.json`.
+
+The old `music-player` config is used when `media-player` has none, so an
+existing setup keeps working after the rename.
 
 ## Config
 
@@ -135,7 +144,7 @@ apply otherwise.
 ```toml
 [library]
 roots = ["~/Music"]
-download_dir = "~/Music"
+download_dir = "~/Music"  # defaults to the first root
 video_dir = "~/Videos"
 
 [playback]
@@ -153,9 +162,6 @@ url = "https://ice1.somafm.com/groovesalad-128-mp3"
 name = "lofi"
 url = "https://www.youtube.com/watch?v=jfKfPfyJRdk"
 ```
-
-`download_dir` defaults to the first entry of `roots`, and `video_dir`
-defaults to `~/Videos`.
 
 ## Installation
 
