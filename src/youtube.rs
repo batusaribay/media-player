@@ -45,24 +45,52 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<Remote>> {
         ));
     }
 
-    let mut results = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut fields = line.splitn(4, '\t');
-        let Some(id) = fields.next().filter(|id| valid_id(id)) else {
-            continue;
-        };
-        let title = clean(fields.next().unwrap_or_default());
-        let duration_ms = fields.next().and_then(duration_ms).unwrap_or(0);
-        let channel = clean(fields.next().unwrap_or_default());
-        results.push(Remote {
-            id: id.to_string(),
-            title,
-            channel,
-            duration_ms,
-            url: format!("https://www.youtube.com/watch?v={id}"),
-        });
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(parse_remote)
+        .collect())
+}
+
+/// Metadata for one video URL, without searching for the URL text.
+pub fn info(url: &str) -> Result<Remote> {
+    let output = Command::new("yt-dlp")
+        .args([
+            "--no-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--print",
+            "%(id)s\t%(title)s\t%(duration)s\t%(channel)s",
+        ])
+        .arg(url)
+        .output()
+        .context("failed to run yt-dlp, install it to read YouTube metadata")?;
+
+    if !output.status.success() {
+        return Err(anyhow!(
+            "yt-dlp metadata failed: {}",
+            stderr_tail(&output.stderr)
+        ));
     }
-    Ok(results)
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(parse_remote)
+        .ok_or_else(|| anyhow!("yt-dlp returned an invalid video id"))
+}
+
+fn parse_remote(line: &str) -> Option<Remote> {
+    let mut fields = line.splitn(4, '\t');
+    let id = fields.next().filter(|id| valid_id(id))?;
+    let title = clean(fields.next().unwrap_or_default());
+    let duration_ms = fields.next().and_then(duration_ms).unwrap_or(0);
+    let channel = clean(fields.next().unwrap_or_default());
+    Some(Remote {
+        id: id.to_string(),
+        title,
+        channel,
+        duration_ms,
+        url: format!("https://www.youtube.com/watch?v={id}"),
+    })
 }
 
 pub fn fetch(remote: &Remote) -> Result<PathBuf> {
@@ -341,8 +369,7 @@ pub fn id_from_url(url: &str) -> Option<String> {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
+    id.len() == 11
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
@@ -492,6 +519,9 @@ mod tests {
     #[test]
     fn validates_ids_and_durations() {
         assert!(valid_id("dQw4w9WgXcQ"));
+        assert!(!valid_id("UCDKTjYg0GfYcnsu9sbfY-XQ"));
+        assert!(!valid_id("dQw4w9WgXc"));
+        assert!(!valid_id("dQw4w9WgXcQQ"));
         assert!(!valid_id("../outside"));
         assert!(!valid_id("id/with/slash"));
         assert!(!valid_id(""));
@@ -499,6 +529,17 @@ mod tests {
         assert_eq!(duration_ms("NaN"), None);
         assert_eq!(duration_ms("inf"), None);
         assert_eq!(duration_ms("-1"), None);
+    }
+
+    #[test]
+    fn parses_one_remote_per_line_and_drops_channels() {
+        let remote = parse_remote("fhsAiQTsw40\tTitle\t2581\tChannel").unwrap();
+        assert_eq!(remote.id, "fhsAiQTsw40");
+        assert_eq!(remote.title, "Title");
+        assert_eq!(remote.channel, "Channel");
+        assert_eq!(remote.duration_ms, 2_581_000);
+        assert_eq!(remote.url, "https://www.youtube.com/watch?v=fhsAiQTsw40");
+        assert!(parse_remote("UCDKTjYg0GfYcnsu9sbfY-XQ\tChannel\tNA\tChannel").is_none());
     }
 
     #[test]

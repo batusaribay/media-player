@@ -646,6 +646,11 @@ fn resolve(
         matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled);
     let local_allowed = matches!(source, Source::Auto | Source::Local);
 
+    if remote_allowed && is_web_url(query) {
+        let remote = youtube::info(query).map_err(|error| contextual(EXIT_FAILURE, error))?;
+        return Ok(Resolved::Remote(remote));
+    }
+
     if local_allowed {
         let tracks = local_tracks(config, no_cache)?;
         let ranked = matcher::rank(tracks, query);
@@ -737,9 +742,12 @@ fn radio(
     video::play_radio(&url, volume).map_err(|error| contextual(EXIT_FAILURE, error))
 }
 
+fn is_web_url(query: &str) -> bool {
+    query.starts_with("http://") || query.starts_with("https://")
+}
+
 fn direct_video_source(query: &str) -> Option<String> {
-    if query.starts_with("http://") || query.starts_with("https://") || query.starts_with("file://")
-    {
+    if is_web_url(query) || query.starts_with("file://") {
         return Some(query.to_string());
     }
     let path = Path::new(query);
