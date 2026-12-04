@@ -17,7 +17,8 @@ which keeps its own resume positions.
 The CLI resolves the query against the local index or YouTube, then downloads
 YouTube audio into the cache. `save` copies a downloaded track into the library
 with an `Artist - Title` name and tags, so it plays offline like any local file;
-`save --video` downloads a merged video with yt-dlp instead.
+`save --video` downloads a merged video with yt-dlp, capped at 1080p unless
+`--quality` is given.
 
 Audio goes to a loopback daemon over a small JSON protocol. The daemon owns
 rodio playback, the queue, loop mode, and volume, so the command exits and the
@@ -79,6 +80,7 @@ media-player play --video https://www.youtube.com/watch?v=... --quality 720
 media-player play --video "a long talk" --from 12:30
 media-player save "kind of blue"
 media-player save --video "a documentary"
+media-player save --video "a documentary" --quality 720
 media-player save --to ~/Music/Jazz
 media-player queue add "kind of blue"
 media-player queue list

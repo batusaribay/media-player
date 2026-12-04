@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::config;
 
 const PLAYABLE_EXTENSIONS: [&str; 6] = ["m4a", "mp4", "mp3", "flac", "wav", "ogg"];
+const DEFAULT_VIDEO_HEIGHT: u32 = 1080;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Remote {
@@ -210,7 +211,11 @@ pub fn save(remote: &Remote, dir: &Path) -> Result<Saved> {
 const VIDEO_EXTENSIONS: [&str; 4] = ["mp4", "mkv", "webm", "mov"];
 
 /// Download the video with yt-dlp, merging the best video and audio streams.
-pub fn save_video(remote: &Remote, dir: &Path) -> Result<Saved> {
+fn video_format(height: u32) -> String {
+    format!("bestvideo[height<=?{height}]+bestaudio/best[height<=?{height}]")
+}
+
+pub fn save_video(remote: &Remote, dir: &Path, quality: Option<u32>) -> Result<Saved> {
     if !valid_id(&remote.id) {
         bail!("yt-dlp returned an invalid video id");
     }
@@ -218,6 +223,7 @@ pub fn save_video(remote: &Remote, dir: &Path) -> Result<Saved> {
     let dir =
         fs::canonicalize(dir).with_context(|| format!("failed to resolve {}", dir.display()))?;
     let name = save_name(remote);
+    let format = video_format(quality.unwrap_or(DEFAULT_VIDEO_HEIGHT));
 
     for extension in VIDEO_EXTENSIONS {
         let target = dir.join(format!("{name}.{extension}"));
@@ -233,7 +239,7 @@ pub fn save_video(remote: &Remote, dir: &Path) -> Result<Saved> {
     let output = Command::new("yt-dlp")
         .args([
             "-f",
-            "bestvideo*+bestaudio/best",
+            &format,
             "--merge-output-format",
             "mp4",
             "--no-playlist",
@@ -529,6 +535,18 @@ mod tests {
         assert_eq!(duration_ms("NaN"), None);
         assert_eq!(duration_ms("inf"), None);
         assert_eq!(duration_ms("-1"), None);
+    }
+
+    #[test]
+    fn video_saves_cap_the_height() {
+        assert_eq!(
+            video_format(1080),
+            "bestvideo[height<=?1080]+bestaudio/best[height<=?1080]"
+        );
+        assert_eq!(
+            video_format(720),
+            "bestvideo[height<=?720]+bestaudio/best[height<=?720]"
+        );
     }
 
     #[test]

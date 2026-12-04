@@ -126,6 +126,9 @@ enum Command {
         /// Download the video instead of the audio.
         #[arg(long)]
         video: bool,
+        /// Maximum video height to save (default 1080).
+        #[arg(long, value_name = "HEIGHT", requires = "video", value_parser = parse_quality)]
+        quality: Option<u32>,
     },
     /// Manage the queue.
     Queue {
@@ -325,14 +328,22 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Some(Command::Radio { station, list }) => {
             radio(&config, &reporter, station.as_deref(), list, cli.volume)
         }
-        Some(Command::Save { query, to, video }) => save(
-            &config,
-            &reporter,
-            query.as_deref(),
+        Some(Command::Save {
+            query,
             to,
             video,
-            cli.source,
-            cli.no_cache,
+            quality,
+        }) => save(
+            &config,
+            &reporter,
+            SaveRequest {
+                query,
+                to,
+                video,
+                quality,
+                source: cli.source,
+                no_cache: cli.no_cache,
+            },
         ),
         Some(Command::Queue { command }) => match command {
             QueueCommand::Add { query } => {
@@ -809,25 +820,26 @@ fn play_video(
     video::play(&url, &options).map_err(|error| contextual(EXIT_FAILURE, error))
 }
 
-fn save(
-    config: &Config,
-    reporter: &Reporter,
-    query: Option<&str>,
+struct SaveRequest {
+    query: Option<String>,
     to: Option<PathBuf>,
     video: bool,
+    quality: Option<u32>,
     source: Source,
     no_cache: bool,
-) -> Result<(), Failure> {
+}
+
+fn save(config: &Config, reporter: &Reporter, request: SaveRequest) -> Result<(), Failure> {
     // Saving is a download command. A fuzzy local match must not block fetching
     // a YouTube variant, so auto resolves to YouTube here.
-    let source = save_source(source);
-    let remote = match query {
+    let source = save_source(request.source);
+    let remote = match request.query.as_deref() {
         Some(query) => {
             let query = query.trim();
             if query.is_empty() {
                 return Err(Failure::usage("empty query"));
             }
-            match resolve(config, reporter, query, source, no_cache)? {
+            match resolve(config, reporter, query, source, request.no_cache)? {
                 Resolved::Remote(remote) => remote,
                 Resolved::Local(track) => {
                     return Err(Failure::new(
@@ -840,17 +852,18 @@ fn save(
         None => current_remote()?,
     };
 
-    let dir = to
+    let dir = request
+        .to
         .map(|path| config::expand(&path.to_string_lossy()))
         .unwrap_or_else(|| {
-            if video {
+            if request.video {
                 config.video_dir()
             } else {
                 config.download_dir()
             }
         });
-    let saved = if video {
-        youtube::save_video(&remote, &dir)
+    let saved = if request.video {
+        youtube::save_video(&remote, &dir, request.quality)
     } else {
         youtube::save(&remote, &dir)
     }
@@ -859,7 +872,7 @@ fn save(
 
     reporter.emit(json!({
         "event": "save",
-        "kind": if video { "video" } else { "audio" },
+        "kind": if request.video { "video" } else { "audio" },
         "title": &remote.title,
         "artist": &remote.channel,
         "path": &path,
@@ -1086,6 +1099,7 @@ mod tests {
                 query: None,
                 to: None,
                 video: false,
+                quality: None,
             })
         ));
         let cli =
@@ -1096,6 +1110,7 @@ mod tests {
                 query: Some(query),
                 to: Some(to),
                 video: false,
+                quality: None,
             }) if query == "song" && to.as_path().to_str() == Some("/srv/music")
         ));
         let cli = Cli::try_parse_from(["media-player", "save", "clip", "--video"]).unwrap();
@@ -1103,6 +1118,23 @@ mod tests {
             cli.command,
             Some(Command::Save { video: true, .. })
         ));
+        let cli = Cli::try_parse_from([
+            "media-player",
+            "save",
+            "clip",
+            "--video",
+            "--quality",
+            "720",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Save {
+                quality: Some(720),
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["media-player", "save", "clip", "--quality", "720"]).is_err());
         let cli = Cli::try_parse_from([
             "media-player",
             "play",
