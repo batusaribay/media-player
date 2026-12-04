@@ -78,19 +78,7 @@ impl Config {
         let path = config_path();
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                let legacy = legacy_config_path();
-                match std::fs::read_to_string(&legacy) {
-                    Ok(text) => text,
-                    Err(legacy_error) if legacy_error.kind() == ErrorKind::NotFound => {
-                        return Ok(Self::default());
-                    }
-                    Err(legacy_error) => {
-                        return Err(legacy_error)
-                            .with_context(|| format!("failed to read {}", legacy.display()));
-                    }
-                }
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to read {}", path.display()));
             }
@@ -199,22 +187,14 @@ impl Config {
 }
 
 pub fn config_path() -> PathBuf {
-    if let Some(path) =
-        std::env::var_os("MEDIA_PLAYER_CONFIG").or_else(|| std::env::var_os("MUSIC_PLAYER_CONFIG"))
-    {
+    if let Some(path) = std::env::var_os("MEDIA_PLAYER_CONFIG") {
         return PathBuf::from(path);
     }
     config_base().join("media-player").join("config.toml")
 }
 
-fn legacy_config_path() -> PathBuf {
-    config_base().join("music-player").join("config.toml")
-}
-
 pub fn cache_dir() -> PathBuf {
-    if let Some(path) =
-        std::env::var_os("MEDIA_PLAYER_CACHE").or_else(|| std::env::var_os("MUSIC_PLAYER_CACHE"))
-    {
+    if let Some(path) = std::env::var_os("MEDIA_PLAYER_CACHE") {
         return PathBuf::from(path);
     }
     cache_base().join("media-player")
