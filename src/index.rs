@@ -330,6 +330,11 @@ fn write_cache(path: &Path, tracks: &[Track]) -> Result<()> {
         fs::remove_file(&temp).ok();
         return Err(error).with_context(|| format!("failed to write {}", temp.display()));
     }
+    // Windows does not rename over an existing file.
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
     if let Err(error) = fs::rename(&temp, path) {
         fs::remove_file(&temp).ok();
         return Err(error).with_context(|| format!("failed to replace {}", path.display()));
