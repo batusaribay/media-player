@@ -132,6 +132,12 @@ impl Config {
         self.library.roots.iter().map(|root| expand(root)).collect()
     }
 
+    /// Video files are indexed from `library.video_dir`, where `save --video`
+    /// writes.
+    pub fn video_roots(&self) -> Vec<PathBuf> {
+        vec![self.video_dir()]
+    }
+
     /// Where `save` puts downloaded tracks. Falls back to the first library
     /// root so a saved track is indexed without extra configuration.
     pub fn download_dir(&self) -> PathBuf {

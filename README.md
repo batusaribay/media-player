@@ -15,10 +15,11 @@ which keeps its own resume positions.
 ## How it works
 
 The CLI resolves the query against the local index or YouTube, then downloads
-YouTube audio into the cache. `save` copies a downloaded track into the library
-with an `Artist - Title` name and tags, so it plays offline like any local file;
-`save --video` downloads a merged video with yt-dlp, capped at 1080p unless
-`--quality` is given.
+YouTube audio into the cache. Music is indexed from `library.roots` by tags,
+while videos are indexed from `library.video_dir` by filename. `save` copies a
+downloaded track into the library with an `Artist - Title` name and tags, so it
+plays offline like any local file; `save --video` downloads a merged video with
+yt-dlp, capped at 1080p unless `--quality` is given.
 
 Audio goes to a loopback daemon over a small JSON protocol. The daemon owns
 rodio playback, the queue, loop mode, and volume, so the command exits and the
@@ -32,14 +33,15 @@ starts playback when nothing is playing. `search --source auto` puts a confident
 local match first and otherwise leads with YouTube, so a loose local file cannot
 hide live streams. There is no autoplay or recommendation engine.
 
-`play --video` resolves a URL, a local video path, or the best YouTube match and
-runs mpv with a private watch-later directory, so closing the window resumes
-where you stopped; `--no-resume` starts over and `--from` starts at a given
-time. `radio` plays an Icecast, Shoutcast, HLS, or YouTube live URL through mpv
-in audio-only mode, with named stations from the config. The index cache,
-downloaded audio, video resume state, and daemon state live under the platform
-cache directory, `~/.cache/media-player` on Linux. Commands that return data
-support `--json`; diagnostics go to stderr.
+`play --video` resolves a URL, a local video path, a name in the video index, or
+the best YouTube match and runs mpv with a private watch-later directory, so
+closing the window resumes where you stopped; `--no-resume` starts over and
+`--from` starts at a given time. Local videos are tried first, and
+`--source youtube` skips them. `radio` plays an Icecast, Shoutcast, HLS, or
+YouTube live URL through mpv in audio-only mode, with named stations from the
+config. The index cache, downloaded audio, video resume state, and daemon state
+live under the platform cache directory, `~/.cache/media-player` on Linux.
+Commands that return data support `--json`; diagnostics go to stderr.
 
 ## Usage
 
@@ -49,6 +51,7 @@ media-player [OPTIONS] [QUERY] [COMMAND]
 Commands:
   play      Play the best match, or resume when no query is given
   search    List ranked matches without playing
+  list      List local music or videos
   youtube   Play from YouTube only
   radio     Play an internet radio stream or a configured station
   save      Save a YouTube track or video to the local library
@@ -70,7 +73,7 @@ Commands:
 Options:
       --json             Emit JSON to stdout
       --source <SOURCE>  Where to look for the song [default: auto]
-      --limit <LIMIT>    Maximum number of results [default: 10]
+      --limit <LIMIT>    Maximum number of results (default: 10)
       --volume <VOLUME>  Playback volume from 0.0 to 1.0
       --no-cache         Bypass the index cache for this run
       --duration         Print the duration without playing
@@ -81,6 +84,10 @@ Options:
 ```bash
 media-player "bohemian rhapsody"
 media-player search "lofi live stream"
+media-player list
+media-player list --video
+media-player list --filter miles
+media-player list --paths
 media-player radio groove
 media-player radio https://ice1.somafm.com/groovesalad-128-mp3
 media-player radio --list

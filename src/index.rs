@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config;
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const AUDIO_EXTENSIONS: [&str; 7] = ["aac", "flac", "m4a", "mp3", "mp4", "ogg", "wav"];
+const VIDEO_EXTENSIONS: [&str; 6] = ["avi", "m4v", "mkv", "mov", "mp4", "webm"];
+const AUDIO_CACHE: &str = "index.json";
+const VIDEO_CACHE: &str = "video-index.json";
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +43,39 @@ struct Cache {
 }
 
 pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
-    let cache_path = config::cache_dir().join("index.json");
+    scan(
+        roots,
+        use_cache,
+        &AUDIO_EXTENSIONS,
+        AUDIO_CACHE,
+        Kind::Audio,
+    )
+}
+
+pub fn load_videos(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
+    scan(
+        roots,
+        use_cache,
+        &VIDEO_EXTENSIONS,
+        VIDEO_CACHE,
+        Kind::Video,
+    )
+}
+
+#[derive(Copy, Clone)]
+enum Kind {
+    Audio,
+    Video,
+}
+
+fn scan(
+    roots: &[PathBuf],
+    use_cache: bool,
+    extensions: &[&str],
+    cache_name: &str,
+    kind: Kind,
+) -> Result<Scan> {
+    let cache_path = config::cache_dir().join(cache_name);
     let cached = if use_cache {
         read_cache(&cache_path).unwrap_or_default()
     } else {
@@ -51,7 +86,7 @@ pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
     let mut files = Vec::new();
     for root in roots {
         if root.is_dir() {
-            walk(root, &mut files);
+            walk(root, &mut files, extensions);
         }
     }
     files.sort();
@@ -91,7 +126,10 @@ pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
             continue;
         }
 
-        tracks.push(probe(&path, size, mtime));
+        tracks.push(match kind {
+            Kind::Audio => probe(&path, size, mtime),
+            Kind::Video => probe_video(&path, size, mtime),
+        });
         probed += 1;
     }
 
@@ -112,12 +150,17 @@ pub fn load(roots: &[PathBuf], use_cache: bool) -> Result<Scan> {
     })
 }
 
-fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, files: &mut Vec<PathBuf>, extensions: &[&str]) {
     let mut seen = std::collections::HashSet::new();
-    walk_inner(dir, files, &mut seen);
+    walk_inner(dir, files, extensions, &mut seen);
 }
 
-fn walk_inner(dir: &Path, files: &mut Vec<PathBuf>, seen: &mut std::collections::HashSet<PathBuf>) {
+fn walk_inner(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    extensions: &[&str],
+    seen: &mut std::collections::HashSet<PathBuf>,
+) {
     // Follow directory symlinks, but visit each real directory once so a link
     // cycle cannot hang the scan.
     let Ok(canonical) = fs::canonicalize(dir) else {
@@ -137,9 +180,9 @@ fn walk_inner(dir: &Path, files: &mut Vec<PathBuf>, seen: &mut std::collections:
         };
         if metadata.is_dir() {
             if !is_hidden(&path) {
-                walk_inner(&path, files, seen);
+                walk_inner(&path, files, extensions, seen);
             }
-        } else if metadata.is_file() && has_audio_extension(&path) {
+        } else if metadata.is_file() && has_extension(&path, extensions) {
             files.push(path);
         }
     }
@@ -151,11 +194,27 @@ fn is_hidden(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with('.'))
 }
 
-fn has_audio_extension(path: &Path) -> bool {
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
-        .is_some_and(|ext| AUDIO_EXTENSIONS.contains(&ext.as_str()))
+        .is_some_and(|ext| extensions.contains(&ext.as_str()))
+}
+
+fn probe_video(path: &Path, size: u64, mtime: u64) -> Track {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown");
+    Track {
+        path: path.to_string_lossy().into_owned(),
+        title: strip_track_number(stem).trim().to_string(),
+        artist: String::new(),
+        album: String::new(),
+        duration_ms: 0,
+        size,
+        mtime,
+    }
 }
 
 fn probe(path: &Path, size: u64, mtime: u64) -> Track {
@@ -307,5 +366,27 @@ mod tests {
         let (artist, title) = split_filename(Path::new("/music/So What.mp3"));
         assert!(artist.is_empty());
         assert_eq!(title, "So What");
+    }
+
+    #[test]
+    fn video_extensions_are_recognized() {
+        assert!(has_extension(Path::new("/v/Talk.MKV"), &VIDEO_EXTENSIONS));
+        assert!(has_extension(Path::new("/v/Talk.mp4"), &VIDEO_EXTENSIONS));
+        assert!(!has_extension(Path::new("/v/Talk.txt"), &VIDEO_EXTENSIONS));
+    }
+
+    #[test]
+    fn videos_take_their_title_from_the_filename() {
+        let track = probe_video(Path::new("/videos/01. A Talk.mp4"), 10, 20);
+        assert_eq!(track.title, "A Talk");
+        assert_eq!(track.artist, "");
+        assert_eq!(track.duration_ms, 0);
+    }
+
+    #[test]
+    fn video_titles_keep_the_whole_stem() {
+        let track = probe_video(Path::new("/videos/Channel - A Talk.mkv"), 10, 20);
+        assert_eq!(track.title, "Channel - A Talk");
+        assert_eq!(track.artist, "");
     }
 }

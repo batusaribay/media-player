@@ -45,9 +45,9 @@ struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = Source::Auto)]
     source: Source,
 
-    /// Maximum number of results.
-    #[arg(long, global = true, default_value_t = 10)]
-    limit: usize,
+    /// Maximum number of results (default: 10).
+    #[arg(long, global = true, value_name = "LIMIT")]
+    limit: Option<usize>,
 
     /// Playback volume from 0.0 to 1.0.
     #[arg(long, global = true, value_parser = parse_volume)]
@@ -102,6 +102,18 @@ enum Command {
     Search {
         /// Song name or search query.
         query: String,
+    },
+    /// List local music or videos.
+    List {
+        /// List local videos instead of music.
+        #[arg(long)]
+        video: bool,
+        /// Only entries whose title, artist, album, or path contains TEXT.
+        #[arg(long, value_name = "TEXT")]
+        filter: Option<String>,
+        /// Print the file path after each entry.
+        #[arg(long)]
+        paths: bool,
     },
     /// Play from YouTube only.
     Youtube {
@@ -276,6 +288,19 @@ fn run(cli: Cli) -> Result<(), Failure> {
             &reporter,
             &query,
             cli.source,
+            cli.limit.unwrap_or(10),
+            cli.no_cache,
+        ),
+        Some(Command::List {
+            video,
+            filter,
+            paths,
+        }) => list(
+            &config,
+            &reporter,
+            video,
+            filter.as_deref(),
+            paths,
             cli.limit,
             cli.no_cache,
         ),
@@ -293,10 +318,19 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 if cli.duration {
                     return Err(Failure::usage("--duration does not apply to video"));
                 }
-                if cli.source == Source::Local {
-                    return Err(Failure::usage("--source local does not apply to video"));
-                }
-                return play_video(&reporter, query, from, !no_resume, quality, cli.volume);
+                return play_video(
+                    &reporter,
+                    VideoRequest {
+                        config: &config,
+                        query,
+                        source: cli.source,
+                        start: from,
+                        resume: !no_resume,
+                        quality,
+                        volume: cli.volume,
+                        no_cache: cli.no_cache,
+                    },
+                );
             }
             match query {
                 Some(query) => play_query(
@@ -391,31 +425,129 @@ fn run(cli: Cli) -> Result<(), Failure> {
 
 fn scan(config: &Config, reporter: &Reporter, no_cache: bool) -> Result<(), Failure> {
     let roots = config.roots();
-    let scan = index::load(&roots, !no_cache).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    let tracks = index::load(&roots, !no_cache).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    let video_roots = config.video_roots();
+    let videos = index::load_videos(&video_roots, !no_cache)
+        .map_err(|error| contextual(EXIT_FAILURE, error))?;
 
     reporter.emit(json!({
         "event": "scan",
         "roots": roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-        "tracks": scan.tracks.len(),
-        "probed": scan.probed,
-        "reused": scan.reused,
-        "skipped": scan.skipped,
-        "cache": scan.cache.display().to_string(),
+        "tracks": tracks.tracks.len(),
+        "probed": tracks.probed,
+        "reused": tracks.reused,
+        "skipped": tracks.skipped,
+        "cache": tracks.cache.display().to_string(),
+        "video_roots": video_roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+        "videos": videos.tracks.len(),
+        "video_probed": videos.probed,
+        "video_reused": videos.reused,
+        "video_skipped": videos.skipped,
+        "video_cache": videos.cache.display().to_string(),
     }));
 
     if !reporter.is_json() {
         output::line(format!(
             "Indexed {} tracks from {} roots ({} probed, {} reused, {} skipped)",
-            scan.tracks.len(),
+            tracks.tracks.len(),
             roots.len(),
-            scan.probed,
-            scan.reused,
-            scan.skipped
+            tracks.probed,
+            tracks.reused,
+            tracks.skipped
+        ));
+        output::line(format!(
+            "Indexed {} videos from {} roots ({} probed, {} reused, {} skipped)",
+            videos.tracks.len(),
+            video_roots.len(),
+            videos.probed,
+            videos.reused,
+            videos.skipped
         ));
         output::line(format!(
             "Cache: {}",
-            clean_line(&scan.cache.display().to_string())
+            clean_line(&tracks.cache.display().to_string())
         ));
+        output::line(format!(
+            "Video cache: {}",
+            clean_line(&videos.cache.display().to_string())
+        ));
+    }
+    Ok(())
+}
+
+fn list(
+    config: &Config,
+    reporter: &Reporter,
+    video: bool,
+    filter: Option<&str>,
+    paths: bool,
+    limit: Option<usize>,
+    no_cache: bool,
+) -> Result<(), Failure> {
+    let (mut tracks, kind, roots) = if video {
+        (
+            video_tracks(config, no_cache)?,
+            "video",
+            config.video_roots(),
+        )
+    } else {
+        (local_tracks(config, no_cache)?, "audio", config.roots())
+    };
+
+    if let Some(filter) = filter.map(str::trim).filter(|value| !value.is_empty()) {
+        let needle = matcher::fold(filter);
+        tracks.retain(|track| {
+            let haystack = matcher::fold(&format!(
+                "{} {} {} {}",
+                track.title, track.artist, track.album, track.path
+            ));
+            haystack.contains(&needle)
+        });
+    }
+
+    tracks.sort_by(|a, b| {
+        matcher::fold(&a.artist)
+            .cmp(&matcher::fold(&b.artist))
+            .then_with(|| matcher::fold(&a.album).cmp(&matcher::fold(&b.album)))
+            .then_with(|| matcher::fold(&a.title).cmp(&matcher::fold(&b.title)))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    if let Some(limit) = limit {
+        tracks.truncate(limit.max(1));
+    }
+
+    reporter.emit(json!({
+        "event": "list",
+        "kind": kind,
+        "roots": roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+        "count": tracks.len(),
+        "tracks": tracks.iter().map(|track| json!({
+            "title": &track.title,
+            "artist": &track.artist,
+            "album": &track.album,
+            "duration_ms": track.duration_ms,
+            "path": &track.path,
+        })).collect::<Vec<_>>(),
+    }));
+
+    if !reporter.is_json() {
+        if tracks.is_empty() {
+            let label = if video { "videos" } else { "music" };
+            output::line(format!("No {label} found."));
+        }
+        for track in &tracks {
+            let entry = if video {
+                clean_line(&track.title)
+            } else {
+                describe(track)
+            };
+            if paths {
+                output::line(format!("{entry}  {}", clean_line(&track.path)));
+            } else {
+                output::line(entry);
+            }
+        }
     }
     Ok(())
 }
@@ -770,14 +902,28 @@ fn direct_video_source(query: &str) -> Option<String> {
     })
 }
 
-fn play_video(
-    reporter: &Reporter,
-    query: &str,
+struct VideoRequest<'a> {
+    config: &'a Config,
+    query: &'a str,
+    source: Source,
     start: Option<String>,
     resume: bool,
     quality: Option<u32>,
     volume: Option<f32>,
-) -> Result<(), Failure> {
+    no_cache: bool,
+}
+
+fn play_video(reporter: &Reporter, request: VideoRequest<'_>) -> Result<(), Failure> {
+    let VideoRequest {
+        config,
+        query,
+        source,
+        start,
+        resume,
+        quality,
+        volume,
+        no_cache,
+    } = request;
     let query = query.trim();
     if query.is_empty() {
         return Err(Failure::usage("empty query"));
@@ -786,14 +932,47 @@ fn play_video(
     let (url, title) = if let Some(url) = direct_video_source(query) {
         (url, String::new())
     } else {
-        let remote = youtube::search(query, 1)
-            .map_err(|error| contextual(EXIT_FAILURE, error))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                Failure::new(EXIT_NO_MATCH, format!("no YouTube match for \"{query}\""))
-            })?;
-        (remote.url, remote.title)
+        let local_allowed = matches!(source, Source::Auto | Source::Local);
+        let remote_allowed =
+            matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled);
+
+        let mut local = None;
+        if local_allowed {
+            let ranked = matcher::rank(video_tracks(config, no_cache)?, query);
+            if let Some(top) = ranked.first() {
+                let confident = top.score >= config.network.fallback_threshold;
+                if confident || source == Source::Local || !remote_allowed {
+                    local = Some(top.track.clone());
+                } else {
+                    reporter.note(&format!(
+                        "No confident local video match for \"{query}\", trying YouTube."
+                    ));
+                }
+            } else if source == Source::Local || !remote_allowed {
+                return Err(Failure::new(
+                    EXIT_NO_MATCH,
+                    format!("no local video match for \"{query}\""),
+                ));
+            }
+        }
+
+        if let Some(track) = local {
+            (track.path, track.title)
+        } else if remote_allowed {
+            let remote = youtube::search(query, 1)
+                .map_err(|error| contextual(EXIT_FAILURE, error))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    Failure::new(EXIT_NO_MATCH, format!("no YouTube match for \"{query}\""))
+                })?;
+            (remote.url, remote.title)
+        } else {
+            return Err(Failure::new(
+                EXIT_NO_MATCH,
+                format!("no video match for \"{query}\""),
+            ));
+        }
     };
 
     let options = video::WatchOptions {
@@ -1043,6 +1222,13 @@ fn local_tracks(config: &Config, no_cache: bool) -> Result<Vec<Track>, Failure> 
     Ok(scan.tracks)
 }
 
+fn video_tracks(config: &Config, no_cache: bool) -> Result<Vec<Track>, Failure> {
+    let roots = config.video_roots();
+    let scan =
+        index::load_videos(&roots, !no_cache).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    Ok(scan.tracks)
+}
+
 fn describe(track: &Track) -> String {
     let duration = format_duration(track.duration_ms);
     let description = if track.artist.is_empty() {
@@ -1161,6 +1347,23 @@ mod tests {
                 .is_err()
         );
         assert!(Cli::try_parse_from(["media-player", "play", "x", "--from", "1:00"]).is_err());
+        let cli = Cli::try_parse_from([
+            "media-player",
+            "list",
+            "--video",
+            "--filter",
+            "talk",
+            "--paths",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::List {
+                video: true,
+                filter: Some(filter),
+                paths: true,
+            }) if filter == "talk"
+        ));
         let cli = Cli::try_parse_from(["media-player", "seek", "1:20"]).unwrap();
         assert!(matches!(
             cli.command,
