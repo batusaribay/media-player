@@ -24,9 +24,9 @@ rodio playback, the queue, loop mode, and volume, so the command exits and the
 music continues; `next`, `pause`, `queue add`, and `loop` operate on it. It
 starts on first use and exits with `quit`.
 
-`play --video` resolves a URL or the best YouTube match and runs mpv with a
-private watch-later directory, so closing the window resumes where you stopped
-next time. The index cache, downloaded audio, video resume state, and daemon
+`play --video` resolves a URL, a local video path, or the best YouTube match and
+runs mpv with a private watch-later directory, so closing the window resumes
+where you stopped next time. The index cache, downloaded audio, video resume state, and daemon
 state live under the platform cache directory, `~/.cache/media-player` on
 Linux. Commands that return data support `--json`; diagnostics go to stderr.
 
@@ -74,6 +74,7 @@ media-player radio groove
 media-player radio https://ice1.somafm.com/groovesalad-128-mp3
 media-player radio --list
 media-player play --video "a video essay"
+media-player play --video ~/Videos/talk.mp4
 media-player play --video https://www.youtube.com/watch?v=... --quality 720
 media-player play --video "a long talk" --from 12:30
 media-player save "kind of blue"

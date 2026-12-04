@@ -7,7 +7,7 @@ mod player;
 mod video;
 mod youtube;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -73,7 +73,7 @@ enum Source {
 enum Command {
     /// Play the best match, or resume when no query is given.
     Play {
-        /// Song name, video URL, or search query.
+        /// Song name, video URL or path, or search query.
         query: Option<String>,
         /// Play a video in mpv instead of audio.
         #[arg(long)]
@@ -737,6 +737,20 @@ fn radio(
     video::play_radio(&url, volume).map_err(|error| contextual(EXIT_FAILURE, error))
 }
 
+fn direct_video_source(query: &str) -> Option<String> {
+    if query.starts_with("http://") || query.starts_with("https://") || query.starts_with("file://")
+    {
+        return Some(query.to_string());
+    }
+    let path = Path::new(query);
+    path.is_file().then(|| {
+        path.canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
 fn play_video(
     reporter: &Reporter,
     query: &str,
@@ -750,8 +764,8 @@ fn play_video(
         return Err(Failure::usage("empty query"));
     }
 
-    let (url, title) = if query.starts_with("http://") || query.starts_with("https://") {
-        (query.to_string(), String::new())
+    let (url, title) = if let Some(url) = direct_video_source(query) {
+        (url, String::new())
     } else {
         let remote = youtube::search(query, 1)
             .map_err(|error| contextual(EXIT_FAILURE, error))?
@@ -1145,6 +1159,38 @@ mod tests {
         assert!(parse_quality("1").is_err());
         assert!(parse_quality("4321").is_err());
         assert!(parse_quality("high").is_err());
+    }
+
+    #[test]
+    fn direct_video_sources_cover_urls_and_local_files() {
+        assert_eq!(
+            direct_video_source("https://example.com/v"),
+            Some("https://example.com/v".to_string())
+        );
+        assert_eq!(
+            direct_video_source("file:///tmp/v.mp4"),
+            Some("file:///tmp/v.mp4".to_string())
+        );
+        assert_eq!(direct_video_source("no such video"), None);
+
+        let directory = std::env::temp_dir().join(format!(
+            "media-player-video-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("clip.mp4");
+        std::fs::write(&path, b"not really a video").unwrap();
+        let direct = direct_video_source(path.to_str().unwrap()).unwrap();
+        assert!(Path::new(&direct).is_absolute());
+        assert_eq!(
+            Path::new(&direct).canonicalize().unwrap(),
+            path.canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

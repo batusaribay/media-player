@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result, bail};
 
@@ -14,7 +14,7 @@ pub struct WatchOptions {
 /// Arguments for mpv. Kept separate so the command line can be tested.
 pub fn mpv_args(url: &str, options: &WatchOptions) -> Vec<String> {
     let mut args = vec![
-        "--no-terminal".to_string(),
+        "--msg-level=all=error".to_string(),
         "--force-window=yes".to_string(),
     ];
     if options.resume {
@@ -44,20 +44,67 @@ pub fn mpv_args(url: &str, options: &WatchOptions) -> Vec<String> {
 pub fn play(url: &str, options: &WatchOptions) -> Result<()> {
     std::fs::create_dir_all(&options.watch_later)
         .with_context(|| format!("failed to create {}", options.watch_later.display()))?;
-    let status = Command::new("mpv")
-        .args(mpv_args(url, options))
-        .status()
-        .context("failed to run mpv, install it to watch video")?;
-    if !status.success() {
-        bail!("mpv exited with {status}");
+    run_mpv(&mpv_args(url, options), "watch video")
+}
+
+fn run_mpv(args: &[String], action: &str) -> Result<()> {
+    let output = Command::new("mpv")
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to run mpv, install it to {action}"))?;
+    if !output.status.success() {
+        let mut diagnostics = output.stdout;
+        diagnostics.extend_from_slice(&output.stderr);
+        bail!("{}", mpv_failure(&output.status, &diagnostics));
     }
     Ok(())
+}
+
+fn mpv_failure(status: &ExitStatus, stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let detail = summarize_stderr(&stderr);
+    let mut message = format!("mpv exited with {status}");
+    if !detail.is_empty() {
+        message.push_str(&format!(": {detail}"));
+    }
+    if stream_refused(&stderr) {
+        message.push_str(
+            " YouTube refused the stream. Retry, or save it first with `media-player save --video <query>` and open the file.",
+        );
+    }
+    message
+}
+
+fn summarize_stderr(stderr: &str) -> String {
+    let mut lines: Vec<String> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.contains("://"))
+        .map(|line| {
+            if line.chars().count() > 160 {
+                let mut short: String = line.chars().take(157).collect();
+                short.push_str("...");
+                short
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if lines.len() > 4 {
+        lines = lines.split_off(lines.len() - 4);
+    }
+    lines.join(" | ")
+}
+
+fn stream_refused(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("403") || stderr.contains("forbidden") || stderr.contains("googlevideo")
 }
 
 /// Arguments for an audio-only live stream.
 pub fn radio_args(url: &str, volume: Option<f32>) -> Vec<String> {
     let mut args = vec![
-        "--no-terminal".to_string(),
+        "--msg-level=all=error".to_string(),
         "--no-video".to_string(),
         "--force-window=no".to_string(),
     ];
@@ -69,14 +116,7 @@ pub fn radio_args(url: &str, volume: Option<f32>) -> Vec<String> {
 }
 
 pub fn play_radio(url: &str, volume: Option<f32>) -> Result<()> {
-    let status = Command::new("mpv")
-        .args(radio_args(url, volume))
-        .status()
-        .context("failed to run mpv, install it to play radio")?;
-    if !status.success() {
-        bail!("mpv exited with {status}");
-    }
-    Ok(())
+    run_mpv(&radio_args(url, volume), "play radio")
 }
 
 #[cfg(test)]
@@ -124,10 +164,32 @@ mod tests {
     }
 
     #[test]
+    fn stderr_summaries_keep_the_last_four_short_lines() {
+        assert_eq!(summarize_stderr("a\n b \n\nc\nd\ne"), "b | c | d | e");
+        assert_eq!(
+            summarize_stderr("Failed to open https://example.com/v\nNo streams"),
+            "No streams"
+        );
+        let long = "x".repeat(200);
+        let summary = summarize_stderr(&long);
+        assert_eq!(summary.chars().count(), 160);
+        assert!(summary.ends_with("..."));
+    }
+
+    #[test]
+    fn detects_refused_streams() {
+        assert!(stream_refused("[ffmpeg] https: HTTP error 403 Forbidden"));
+        assert!(stream_refused(
+            "Failed to open https://rr2---sn-x.googlevideo.com/videoplayback"
+        ));
+        assert!(!stream_refused("No video or audio streams selected."));
+    }
+
+    #[test]
     fn radio_args_are_audio_only() {
         let args = radio_args("https://example.com/stream", Some(0.5));
         assert!(args.contains(&"--no-video".to_string()));
-        assert!(args.contains(&"--no-terminal".to_string()));
+        assert!(args.contains(&"--msg-level=all=error".to_string()));
         assert!(args.contains(&"--volume=50".to_string()));
         assert_eq!(
             args.last().map(String::as_str),
