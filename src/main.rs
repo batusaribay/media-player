@@ -107,9 +107,12 @@ enum Command {
         /// Song name or search query.
         query: String,
     },
-    /// List local music or videos.
+    /// List local music and videos.
     List {
-        /// List local videos instead of music.
+        /// Only list local music.
+        #[arg(long, conflicts_with = "video")]
+        music: bool,
+        /// Only list local videos.
         #[arg(long)]
         video: bool,
         /// Only entries whose title, artist, album, or path contains TEXT.
@@ -330,17 +333,21 @@ fn run(cli: Cli) -> Result<(), Failure> {
             cli.no_cache,
         ),
         Some(Command::List {
+            music,
             video,
             filter,
             paths,
         }) => list(
-            &config,
             &reporter,
-            video,
-            filter.as_deref(),
-            paths,
-            cli.limit,
-            cli.no_cache,
+            ListRequest {
+                config: &config,
+                music_only: music,
+                video_only: video,
+                filter: filter.as_deref(),
+                paths,
+                limit: cli.limit,
+                no_cache: cli.no_cache,
+            },
         ),
         Some(Command::Play {
             query,
@@ -524,81 +531,148 @@ fn scan(config: &Config, reporter: &Reporter, no_cache: bool) -> Result<(), Fail
     Ok(())
 }
 
-fn list(
-    config: &Config,
-    reporter: &Reporter,
-    video: bool,
-    filter: Option<&str>,
+struct ListRequest<'a> {
+    config: &'a Config,
+    music_only: bool,
+    video_only: bool,
+    filter: Option<&'a str>,
     paths: bool,
     limit: Option<usize>,
     no_cache: bool,
-) -> Result<(), Failure> {
-    let (mut tracks, kind, roots) = if video {
-        (
-            video_tracks(config, no_cache)?,
-            "video",
-            config.video_roots(),
-        )
+}
+
+fn list(reporter: &Reporter, request: ListRequest<'_>) -> Result<(), Failure> {
+    let ListRequest {
+        config,
+        music_only,
+        video_only,
+        filter,
+        paths,
+        limit,
+        no_cache,
+    } = request;
+    let include_music = !video_only;
+    let include_video = !music_only;
+    let needle = filter
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(matcher::fold);
+
+    let mut music = if include_music {
+        local_tracks(config, no_cache)?
     } else {
-        (local_tracks(config, no_cache)?, "audio", config.roots())
+        Vec::new()
+    };
+    let mut videos = if include_video {
+        video_tracks(config, no_cache)?
+    } else {
+        Vec::new()
     };
 
-    if let Some(filter) = filter.map(str::trim).filter(|value| !value.is_empty()) {
-        let needle = matcher::fold(filter);
-        tracks.retain(|track| {
-            let haystack = matcher::fold(&format!(
-                "{} {} {} {}",
-                track.title, track.artist, track.album, track.path
-            ));
-            haystack.contains(&needle)
-        });
+    if let Some(needle) = &needle {
+        music.retain(|track| matches_filter(track, needle));
+        videos.retain(|track| matches_filter(track, needle));
     }
 
-    tracks.sort_by(|a, b| {
+    music.sort_by(|a, b| {
         matcher::fold(&a.artist)
             .cmp(&matcher::fold(&b.artist))
             .then_with(|| matcher::fold(&a.album).cmp(&matcher::fold(&b.album)))
             .then_with(|| matcher::fold(&a.title).cmp(&matcher::fold(&b.title)))
             .then_with(|| a.path.cmp(&b.path))
     });
+    videos.sort_by(|a, b| {
+        matcher::fold(&a.title)
+            .cmp(&matcher::fold(&b.title))
+            .then_with(|| a.path.cmp(&b.path))
+    });
 
     if let Some(limit) = limit {
-        tracks.truncate(limit.max(1));
+        let limit = limit.max(1);
+        music.truncate(limit);
+        videos.truncate(limit);
     }
 
     reporter.emit(json!({
         "event": "list",
-        "kind": kind,
-        "roots": roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-        "count": tracks.len(),
-        "tracks": tracks.iter().map(|track| json!({
-            "title": &track.title,
-            "artist": &track.artist,
-            "album": &track.album,
-            "duration_ms": track.duration_ms,
-            "path": &track.path,
-        })).collect::<Vec<_>>(),
+        "roots": config.roots().iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+        "video_roots": config.video_roots().iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+        "music_count": music.len(),
+        "video_count": videos.len(),
+        "music": music.iter().map(|track| track_json(track, "music")).collect::<Vec<_>>(),
+        "videos": videos.iter().map(|track| track_json(track, "video")).collect::<Vec<_>>(),
     }));
 
     if !reporter.is_json() {
-        if tracks.is_empty() {
-            let label = if video { "videos" } else { "music" };
-            output::line(format!("No {label} found."));
-        }
-        for track in &tracks {
-            let entry = if video {
-                clean_line(&track.title)
-            } else {
-                describe(track)
-            };
-            if paths {
-                output::line(format!("{entry}  {}", clean_line(&track.path)));
-            } else {
-                output::line(entry);
+        let both = include_music && include_video;
+        if both {
+            if !music.is_empty() {
+                output::line("Music");
+                for track in &music {
+                    print_list_entry(track, true, paths);
+                }
+            }
+            if !videos.is_empty() {
+                if !music.is_empty() {
+                    output::line("");
+                }
+                output::line("Videos");
+                for track in &videos {
+                    print_list_entry(track, false, paths);
+                }
+            }
+            if music.is_empty() && videos.is_empty() {
+                output::line("No music or videos found.");
+            }
+        } else if include_music {
+            if music.is_empty() {
+                output::line("No music found.");
+            }
+            for track in &music {
+                print_list_entry(track, true, paths);
+            }
+        } else {
+            if videos.is_empty() {
+                output::line("No videos found.");
+            }
+            for track in &videos {
+                print_list_entry(track, false, paths);
             }
         }
     }
     Ok(())
+}
+
+fn matches_filter(track: &Track, needle: &str) -> bool {
+    let haystack = matcher::fold(&format!(
+        "{} {} {} {}",
+        track.title, track.artist, track.album, track.path
+    ));
+    haystack.contains(needle)
+}
+
+fn track_json(track: &Track, kind: &str) -> serde_json::Value {
+    json!({
+        "kind": kind,
+        "title": &track.title,
+        "artist": &track.artist,
+        "album": &track.album,
+        "duration_ms": track.duration_ms,
+        "path": &track.path,
+    })
+}
+
+fn print_list_entry(track: &Track, music: bool, paths: bool) {
+    let entry = if music {
+        describe(track)
+    } else {
+        clean_line(&track.title)
+    };
+    if paths {
+        output::line(format!("{entry}  {}", clean_line(&track.path)));
+    } else {
+        output::line(entry);
+    }
 }
 
 fn search(
@@ -1691,10 +1765,16 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::List {
+                music: false,
                 video: true,
                 filter: Some(filter),
                 paths: true,
             }) if filter == "talk"
+        ));
+        let cli = Cli::try_parse_from(["media-player", "list", "--music"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::List { music: true, .. })
         ));
         let cli = Cli::try_parse_from(["media-player", "queue", "shuffle"]).unwrap();
         assert!(matches!(

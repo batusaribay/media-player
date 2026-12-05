@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -17,6 +17,7 @@ pub fn mpv_args(url: &str, options: &WatchOptions) -> Vec<String> {
     let mut args = vec!["--msg-level=all=error".to_string()];
     if options.terminal {
         args.push("--force-window=no".to_string());
+        args.push("--input-terminal=yes".to_string());
         args.push(format!("--vo={}", terminal_output()));
     } else {
         args.push("--force-window=yes".to_string());
@@ -48,7 +49,12 @@ pub fn mpv_args(url: &str, options: &WatchOptions) -> Vec<String> {
 pub fn play(url: &str, options: &WatchOptions) -> Result<()> {
     std::fs::create_dir_all(&options.watch_later)
         .with_context(|| format!("failed to create {}", options.watch_later.display()))?;
-    run_mpv(&mpv_args(url, options), "watch video")
+    let args = mpv_args(url, options);
+    if options.terminal {
+        run_mpv_terminal(&args, "watch video")
+    } else {
+        run_mpv(&args, "watch video")
+    }
 }
 
 /// Pick the best mpv video output the current terminal is likely to support.
@@ -80,6 +86,22 @@ fn run_mpv(args: &[String], action: &str) -> Result<()> {
         let mut diagnostics = output.stdout;
         diagnostics.extend_from_slice(&output.stderr);
         bail!("{}", mpv_failure(&output.status, &diagnostics));
+    }
+    Ok(())
+}
+
+/// Terminal video output must write to the real terminal and read keys from
+/// it, so only stderr is captured for diagnostics.
+fn run_mpv_terminal(args: &[String], action: &str) -> Result<()> {
+    let output = Command::new("mpv")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("failed to run mpv, install it to {action}"))?;
+    if !output.status.success() {
+        bail!("{}", mpv_failure(&output.status, &output.stderr));
     }
     Ok(())
 }
@@ -182,6 +204,7 @@ mod tests {
         watch.terminal = true;
         let args = mpv_args("https://example.com/v", &watch);
         assert!(args.contains(&"--force-window=no".to_string()));
+        assert!(args.contains(&"--input-terminal=yes".to_string()));
         assert!(args.iter().any(|arg| arg.starts_with("--vo=")));
     }
 

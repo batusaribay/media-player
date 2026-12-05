@@ -59,7 +59,7 @@ media-player [OPTIONS] [QUERY] [COMMAND]
 Commands:
   play      Play the best match, or resume when no query is given
   search    List ranked matches without playing
-  list      List local music or videos
+  list      List local music and videos
   youtube   Play from YouTube only
   radio     Play an internet radio stream or a configured station
   save      Save a YouTube track or video to the local library
@@ -94,6 +94,7 @@ Options:
 media-player "bohemian rhapsody"
 media-player search "lofi live stream"
 media-player list
+media-player list --music
 media-player list --video
 media-player list --filter miles
 media-player list --paths
