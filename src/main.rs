@@ -2,6 +2,7 @@ mod config;
 mod daemon;
 mod index;
 mod matcher;
+mod media;
 mod output;
 mod player;
 mod playlist;

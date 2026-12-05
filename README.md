@@ -30,6 +30,12 @@ the session. `queue shuffle` randomizes the tracks after the current one. The
 daemon listens only on loopback and requires the token in
 `~/.cache/media-player/daemon.json`.
 
+While audio plays, the daemon publishes a media session: MPRIS on Linux, SMTC
+on Windows, and Now Playing on macOS. Media keys, the lock screen, desktop
+media widgets, and `playerctl` can see the track and control play, pause, next,
+previous, stop, seek, and volume. If the platform service is unavailable,
+playback continues without it.
+
 `play` replaces the queue with the best match, while `queue add` appends and
 starts playback when nothing is playing. `search --source auto` puts a confident
 local match first and otherwise leads with YouTube, so a loose local file cannot

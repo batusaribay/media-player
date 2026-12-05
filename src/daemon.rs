@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
+use crate::media::{self, Action};
 use crate::player::Playback;
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -349,6 +350,63 @@ impl Daemon {
         Ok(())
     }
 
+    fn apply_media_action(&mut self, action: Action) -> bool {
+        let result = match action {
+            Action::Play => self.resume(),
+            Action::Pause => self.pause(),
+            Action::Toggle => {
+                if self.active && self.is_paused() {
+                    self.resume()
+                } else if self.active {
+                    self.pause()
+                } else {
+                    self.resume()
+                }
+            }
+            Action::Next => self.next(),
+            Action::Previous => self.previous(),
+            Action::Stop => {
+                self.stop();
+                Ok(())
+            }
+            Action::SeekBy(millis) => self.seek_relative(millis),
+            Action::SeekTo(millis) => self.seek_to(millis),
+            Action::SetVolume(volume) => self.set_volume(volume),
+            Action::Quit => {
+                self.stop();
+                return true;
+            }
+        };
+        if let Err(error) = result {
+            eprintln!("media-player daemon: {error:#}");
+        }
+        false
+    }
+
+    fn is_paused(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|playback| playback.is_paused())
+    }
+
+    fn seek_relative(&mut self, millis: i64) -> Result<()> {
+        if !self.active {
+            bail!("nothing is playing");
+        }
+        let current = self.position_ms() as i64;
+        let target = current.saturating_add(millis).max(0) as u64;
+        self.seek_position(Duration::from_millis(target))
+    }
+
+    fn seek_to(&mut self, millis: u64) -> Result<()> {
+        if self.active {
+            return self.seek_position(Duration::from_millis(millis));
+        }
+        self.resume_position_ms = millis;
+        self.dirty = true;
+        Ok(())
+    }
+
     fn ended(&mut self) -> Result<()> {
         if !self.active {
             return Ok(());
@@ -583,6 +641,11 @@ pub fn run() -> Result<()> {
     if let Some(state) = load_queue_state() {
         daemon.restore(state);
     }
+    let (media_sender, media_receiver) = std::sync::mpsc::channel();
+    let mut media = media::MediaSession::attach(media_sender);
+    if let Some(session) = &mut media {
+        session.update(&daemon.status());
+    }
     let mut last_save = Instant::now();
 
     loop {
@@ -605,6 +668,21 @@ pub fn run() -> Result<()> {
         {
             eprintln!("media-player daemon: {error:#}");
             daemon.active = false;
+        }
+
+        media::pump();
+        let mut quit = false;
+        while let Ok(action) = media_receiver.try_recv() {
+            if daemon.apply_media_action(action) {
+                quit = true;
+                break;
+            }
+        }
+        if quit {
+            break;
+        }
+        if let Some(session) = &mut media {
+            session.update(&daemon.status());
         }
 
         if daemon.dirty || (daemon.active && last_save.elapsed() >= Duration::from_secs(2)) {
@@ -1030,5 +1108,21 @@ mod tests {
         assert_eq!(parsed.queue[0].title, "a");
         assert_eq!(parsed.position_ms, 1500);
         assert_eq!(parsed.loop_mode, LoopMode::Track);
+    }
+
+    #[test]
+    fn media_seek_while_inactive_updates_the_resume_position() {
+        let mut daemon = Daemon::new(1.0, "token".to_string());
+        daemon.queue = vec![track("a")];
+        daemon.current = Some(0);
+        daemon.seek_to(5_000).unwrap();
+        assert_eq!(daemon.position_ms(), 5_000);
+    }
+
+    #[test]
+    fn media_quit_stops_and_signals_the_loop() {
+        let mut daemon = Daemon::new(1.0, "token".to_string());
+        assert!(daemon.apply_media_action(Action::Quit));
+        assert!(!daemon.active);
     }
 }
