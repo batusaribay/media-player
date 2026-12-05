@@ -7,16 +7,20 @@ pub struct WatchOptions {
     pub start: Option<String>,
     pub resume: bool,
     pub quality: Option<u32>,
+    pub terminal: bool,
     pub volume: Option<f32>,
     pub watch_later: PathBuf,
 }
 
 /// Arguments for mpv. Kept separate so the command line can be tested.
 pub fn mpv_args(url: &str, options: &WatchOptions) -> Vec<String> {
-    let mut args = vec![
-        "--msg-level=all=error".to_string(),
-        "--force-window=yes".to_string(),
-    ];
+    let mut args = vec!["--msg-level=all=error".to_string()];
+    if options.terminal {
+        args.push("--force-window=no".to_string());
+        args.push(format!("--vo={}", terminal_output()));
+    } else {
+        args.push("--force-window=yes".to_string());
+    }
     if options.resume {
         args.push("--save-position-on-quit".to_string());
         args.push(format!(
@@ -45,6 +49,26 @@ pub fn play(url: &str, options: &WatchOptions) -> Result<()> {
     std::fs::create_dir_all(&options.watch_later)
         .with_context(|| format!("failed to create {}", options.watch_later.display()))?;
     run_mpv(&mpv_args(url, options), "watch video")
+}
+
+/// Pick the best mpv video output the current terminal is likely to support.
+fn terminal_output() -> &'static str {
+    if std::env::var_os("KITTY_WINDOW_ID").is_some() {
+        return "kitty";
+    }
+    match std::env::var("TERM_PROGRAM") {
+        Ok(program)
+            if program.eq_ignore_ascii_case("ghostty")
+                || program.eq_ignore_ascii_case("wezterm") =>
+        {
+            return "kitty";
+        }
+        _ => {}
+    }
+    match std::env::var("TERM") {
+        Ok(term) if term.contains("foot") => "sixel",
+        _ => "tct",
+    }
 }
 
 fn run_mpv(args: &[String], action: &str) -> Result<()> {
@@ -128,6 +152,7 @@ mod tests {
             start: None,
             resume,
             quality: None,
+            terminal: false,
             volume: None,
             watch_later: PathBuf::from("/tmp/media-player/watch_later"),
         }
@@ -149,6 +174,15 @@ mod tests {
         let args = mpv_args("https://example.com/v", &options(false));
         assert!(args.contains(&"--no-resume-playback".to_string()));
         assert!(!args.contains(&"--save-position-on-quit".to_string()));
+    }
+
+    #[test]
+    fn terminal_mode_uses_a_terminal_video_output() {
+        let mut watch = options(true);
+        watch.terminal = true;
+        let args = mpv_args("https://example.com/v", &watch);
+        assert!(args.contains(&"--force-window=no".to_string()));
+        assert!(args.iter().any(|arg| arg.starts_with("--vo=")));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,8 @@ pub struct Request {
     pub command: String,
     #[serde(default)]
     pub track: Option<Track>,
+    #[serde(default)]
+    pub tracks: Option<Vec<Track>>,
     #[serde(default)]
     pub volume: Option<f32>,
     #[serde(default)]
@@ -102,6 +104,17 @@ struct StateFile {
     token: String,
 }
 
+const QUEUE_STATE_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct QueueState {
+    version: u32,
+    queue: Vec<Track>,
+    current: Option<usize>,
+    position_ms: u64,
+    loop_mode: LoopMode,
+}
+
 struct Daemon {
     queue: Vec<Track>,
     current: Option<usize>,
@@ -109,6 +122,8 @@ struct Daemon {
     volume: f32,
     active: bool,
     playback: Option<Playback>,
+    resume_position_ms: u64,
+    dirty: bool,
     token: String,
 }
 
@@ -121,6 +136,8 @@ impl Daemon {
             volume: volume.clamp(0.0, 1.0),
             active: false,
             playback: None,
+            resume_position_ms: 0,
+            dirty: false,
             token,
         }
     }
@@ -147,19 +164,34 @@ impl Daemon {
             playback.set_volume(volume);
             playback.play(PathBuf::from(&track.path).as_path())?;
         }
+        {
+            let volume = self.volume;
+            let playback = self.playback()?;
+            playback.set_volume(volume);
+            playback.play(PathBuf::from(&track.path).as_path())?;
+        }
         self.current = Some(index);
         self.active = true;
+        self.resume_position_ms = 0;
+        self.dirty = true;
         Ok(())
     }
 
     fn start(&mut self, track: Track, volume: Option<f32>) -> Result<()> {
+        self.play_queue(vec![track], volume)
+    }
+
+    fn play_queue(&mut self, tracks: Vec<Track>, volume: Option<f32>) -> Result<()> {
+        if tracks.is_empty() {
+            bail!("playlist is empty");
+        }
         if let Some(volume) = volume {
             self.set_volume(volume)?;
         }
-        self.queue.clear();
-        self.queue.push(track);
+        self.queue = tracks;
         self.current = None;
         self.active = false;
+        self.resume_position_ms = 0;
         if let Some(playback) = &self.playback {
             playback.stop();
         }
@@ -168,8 +200,21 @@ impl Daemon {
 
     fn add(&mut self, track: Track) -> Result<()> {
         self.queue.push(track);
+        self.dirty = true;
         if !self.active {
             self.play_index(self.queue.len() - 1)?;
+        }
+        Ok(())
+    }
+
+    fn shuffle(&mut self) -> Result<()> {
+        if self.queue.len() < 2 {
+            return Ok(());
+        }
+        let start = self.current.map(|index| index + 1).unwrap_or(0);
+        if start < self.queue.len() {
+            fastrand::shuffle(&mut self.queue[start..]);
+            self.dirty = true;
         }
         Ok(())
     }
@@ -183,6 +228,7 @@ impl Daemon {
             .as_ref()
             .ok_or_else(|| anyhow!("nothing is playing"))?;
         playback.pause();
+        self.dirty = true;
         Ok(())
     }
 
@@ -191,10 +237,16 @@ impl Daemon {
             if let Some(playback) = &self.playback {
                 playback.resume();
             }
+            self.dirty = true;
             return Ok(());
         }
         if let Some(index) = self.current {
-            return self.play_index(index);
+            let position = self.resume_position_ms;
+            self.play_index(index)?;
+            if position > 0 {
+                let _ = self.seek_position(Duration::from_millis(position));
+            }
+            return Ok(());
         }
         if !self.queue.is_empty() {
             return self.play_index(0);
@@ -215,10 +267,50 @@ impl Daemon {
     }
 
     fn stop(&mut self) {
+        self.resume_position_ms = self.position_ms();
         if let Some(playback) = &self.playback {
             playback.stop();
         }
         self.active = false;
+        self.dirty = true;
+    }
+
+    fn position_ms(&self) -> u64 {
+        if self.active {
+            self.playback
+                .as_ref()
+                .map(|playback| playback.position().as_millis() as u64)
+                .unwrap_or(0)
+        } else {
+            self.resume_position_ms
+        }
+    }
+
+    fn restore(&mut self, state: QueueState) {
+        if state.version != QUEUE_STATE_VERSION {
+            return;
+        }
+        self.queue = state.queue;
+        self.current = state
+            .current
+            .filter(|index| *index < self.queue.len())
+            .or_else(|| (!self.queue.is_empty()).then_some(0));
+        self.resume_position_ms = state.position_ms;
+        self.loop_mode = state.loop_mode;
+        self.active = false;
+    }
+
+    fn save_queue_state(&mut self) -> Result<()> {
+        let state = QueueState {
+            version: QUEUE_STATE_VERSION,
+            queue: self.queue.clone(),
+            current: self.current,
+            position_ms: self.position_ms(),
+            loop_mode: self.loop_mode,
+        };
+        write_queue_state(&state)?;
+        self.dirty = false;
+        Ok(())
     }
 
     fn seek(&mut self, value: &str) -> Result<()> {
@@ -226,18 +318,24 @@ impl Daemon {
             bail!("nothing is playing");
         }
         let target = parse_seek(value)?;
+        let position = match target {
+            SeekTarget::Absolute(position) => position,
+            SeekTarget::Offset(millis) => {
+                let current = self.position_ms() as i64;
+                Duration::from_millis(current.saturating_add(millis).max(0) as u64)
+            }
+        };
+        self.seek_position(position)
+    }
+
+    fn seek_position(&mut self, position: Duration) -> Result<()> {
         let playback = self
             .playback
             .as_ref()
             .ok_or_else(|| anyhow!("nothing is playing"))?;
-        let position = match target {
-            SeekTarget::Absolute(position) => position,
-            SeekTarget::Offset(millis) => {
-                let current = playback.position().as_millis() as i64;
-                Duration::from_millis(current.saturating_add(millis).max(0) as u64)
-            }
-        };
-        playback.seek(position)
+        playback.seek(position)?;
+        self.dirty = true;
+        Ok(())
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
@@ -264,6 +362,8 @@ impl Daemon {
             Some(index) => self.play_index(index),
             None => {
                 self.active = false;
+                self.resume_position_ms = 0;
+                self.dirty = true;
                 Ok(())
             }
         }
@@ -283,14 +383,7 @@ impl Daemon {
         } else {
             "stopped"
         };
-        let position_ms = if self.active {
-            self.playback
-                .as_ref()
-                .map(|playback| playback.position().as_millis() as u64)
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let position_ms = self.position_ms();
         Status {
             state: state.to_string(),
             track,
@@ -314,11 +407,16 @@ impl Daemon {
                 .ok_or_else(|| anyhow!("play needs a track"))
                 .and_then(|track| self.start(track, request.volume))
                 .map(|()| false),
+            "play_queue" => {
+                let tracks = request.tracks.unwrap_or_default();
+                self.play_queue(tracks, request.volume).map(|()| false)
+            }
             "queue_add" => request
                 .track
                 .ok_or_else(|| anyhow!("queue_add needs a track"))
                 .and_then(|track| self.add(track))
                 .map(|()| false),
+            "shuffle" => self.shuffle().map(|()| false),
             "pause" => self.pause().map(|()| false),
             "resume" => self.resume().map(|()| false),
             "next" => self.next().map(|()| false),
@@ -330,6 +428,7 @@ impl Daemon {
             "loop" => {
                 if let Some(mode) = request.mode {
                     self.loop_mode = mode;
+                    self.dirty = true;
                 }
                 Ok(false)
             }
@@ -361,7 +460,7 @@ impl Daemon {
                     loop_mode: Some(self.loop_mode),
                     ..Response::default()
                 };
-                if command == "queue_list" {
+                if command == "queue_list" || command == "shuffle" {
                     response.queue = Some(self.queue.clone());
                 }
                 (response, quit)
@@ -481,6 +580,10 @@ pub fn run() -> Result<()> {
 
     eprintln!("media-player daemon: 127.0.0.1:{port}");
     let mut daemon = Daemon::new(config.playback.volume, token);
+    if let Some(state) = load_queue_state() {
+        daemon.restore(state);
+    }
+    let mut last_save = Instant::now();
 
     loop {
         match listener.accept() {
@@ -504,9 +607,15 @@ pub fn run() -> Result<()> {
             daemon.active = false;
         }
 
+        if daemon.dirty || (daemon.active && last_save.elapsed() >= Duration::from_secs(2)) {
+            let _ = daemon.save_queue_state();
+            last_save = Instant::now();
+        }
+
         sleep(Duration::from_millis(100));
     }
 
+    let _ = daemon.save_queue_state();
     daemon.stop();
     let _ = fs::remove_file(&state_path);
     Ok(())
@@ -709,6 +818,39 @@ pub fn state_path() -> PathBuf {
     config::cache_dir().join("daemon.json")
 }
 
+fn queue_state_path() -> PathBuf {
+    config::cache_dir().join("queue.json")
+}
+
+fn load_queue_state() -> Option<QueueState> {
+    let text = fs::read_to_string(queue_state_path()).ok()?;
+    let state: QueueState = serde_json::from_str(&text).ok()?;
+    (state.version == QUEUE_STATE_VERSION).then_some(state)
+}
+
+fn write_queue_state(state: &QueueState) -> Result<()> {
+    let path = queue_state_path();
+    let text = serde_json::to_string(state)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    let tmp = parent.join(format!(".queue.json.tmp.{}", std::process::id()));
+    fs::write(&tmp, text).with_context(|| format!("failed to write {}", tmp.display()))?;
+
+    // Windows does not rename over an existing file.
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("failed to replace {}", path.display()));
+    }
+    Ok(())
+}
+
 fn read_state() -> Option<StateFile> {
     let text = fs::read_to_string(state_path()).ok()?;
     serde_json::from_str(&text).ok()
@@ -814,5 +956,79 @@ mod tests {
         assert_eq!(LoopMode::Off.label(), "off");
         assert_eq!(LoopMode::Track.label(), "track");
         assert_eq!(LoopMode::Queue.label(), "queue");
+    }
+
+    fn track(title: &str) -> Track {
+        Track {
+            title: title.to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 1000,
+            path: format!("/tmp/{title}.mp3"),
+            source: "local".to_string(),
+            url: None,
+        }
+    }
+
+    #[test]
+    fn shuffle_keeps_the_current_track_and_its_prefix() {
+        let mut daemon = Daemon::new(1.0, "token".to_string());
+        daemon.queue = vec![track("a"), track("b"), track("c"), track("d")];
+        daemon.current = Some(1);
+        daemon.shuffle().unwrap();
+        assert_eq!(daemon.queue[0].title, "a");
+        assert_eq!(daemon.queue[1].title, "b");
+        let mut rest: Vec<&str> = daemon.queue[2..]
+            .iter()
+            .map(|track| track.title.as_str())
+            .collect();
+        rest.sort();
+        assert_eq!(rest, vec!["c", "d"]);
+    }
+
+    #[test]
+    fn restores_a_saved_queue_and_position() {
+        let mut daemon = Daemon::new(1.0, "token".to_string());
+        daemon.restore(QueueState {
+            version: QUEUE_STATE_VERSION,
+            queue: vec![track("a"), track("b")],
+            current: Some(1),
+            position_ms: 42_000,
+            loop_mode: LoopMode::Queue,
+        });
+        assert_eq!(daemon.queue.len(), 2);
+        assert_eq!(daemon.current, Some(1));
+        assert_eq!(daemon.position_ms(), 42_000);
+        assert_eq!(daemon.loop_mode, LoopMode::Queue);
+    }
+
+    #[test]
+    fn restore_repairs_an_out_of_range_current_index() {
+        let mut daemon = Daemon::new(1.0, "token".to_string());
+        daemon.restore(QueueState {
+            version: QUEUE_STATE_VERSION,
+            queue: vec![track("a")],
+            current: Some(9),
+            position_ms: 0,
+            loop_mode: LoopMode::Off,
+        });
+        assert_eq!(daemon.current, Some(0));
+    }
+
+    #[test]
+    fn queue_state_round_trips_through_json() {
+        let state = QueueState {
+            version: QUEUE_STATE_VERSION,
+            queue: vec![track("a")],
+            current: Some(0),
+            position_ms: 1500,
+            loop_mode: LoopMode::Track,
+        };
+        let text = serde_json::to_string(&state).unwrap();
+        let parsed: QueueState = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.version, QUEUE_STATE_VERSION);
+        assert_eq!(parsed.queue[0].title, "a");
+        assert_eq!(parsed.position_ms, 1500);
+        assert_eq!(parsed.loop_mode, LoopMode::Track);
     }
 }

@@ -196,7 +196,19 @@ pub fn config_path() -> PathBuf {
     if let Some(path) = std::env::var_os("MEDIA_PLAYER_CONFIG") {
         return PathBuf::from(path);
     }
-    config_base().join("media-player").join("config.toml")
+    config_dir().join("config.toml")
+}
+
+/// Configuration and playlists live under the same platform directory.
+pub fn config_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("MEDIA_PLAYER_CONFIG")
+        && let Some(parent) = std::path::Path::new(&path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        return parent.to_path_buf();
+    }
+    config_base().join("media-player")
 }
 
 pub fn cache_dir() -> PathBuf {

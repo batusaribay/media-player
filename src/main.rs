@@ -4,6 +4,7 @@ mod index;
 mod matcher;
 mod output;
 mod player;
+mod playlist;
 mod video;
 mod youtube;
 
@@ -78,6 +79,9 @@ enum Command {
         /// Play a video in mpv instead of audio.
         #[arg(long)]
         video: bool,
+        /// Render the video in the terminal instead of an mpv window.
+        #[arg(long, requires = "video")]
+        terminal: bool,
         /// Start position for video: 30, 1:20, or 1:02:03.
         #[arg(
             long,
@@ -147,6 +151,11 @@ enum Command {
         #[command(subcommand)]
         command: QueueCommand,
     },
+    /// Manage saved playlists.
+    Playlist {
+        #[command(subcommand)]
+        command: PlaylistCommand,
+    },
     /// Pause playback.
     Pause,
     /// Resume playback.
@@ -192,6 +201,35 @@ enum QueueCommand {
     },
     /// List the queue.
     List,
+    /// Shuffle the tracks after the current one.
+    Shuffle,
+}
+
+#[derive(Subcommand, Debug)]
+enum PlaylistCommand {
+    /// List saved playlists.
+    List,
+    /// Show the entries of a playlist.
+    Show { name: String },
+    /// Replace the queue with a playlist.
+    Play {
+        name: String,
+        /// Shuffle the entries before playing.
+        #[arg(long)]
+        shuffle: bool,
+    },
+    /// Save the current queue as a playlist.
+    Save { name: String },
+    /// Add a track to a playlist.
+    Add { name: String, query: String },
+    /// Remove an entry from a playlist by its 1-based index.
+    Remove { name: String, index: usize },
+    /// Delete a playlist.
+    Delete { name: String },
+    /// Import an m3u file into the playlist directory.
+    Import { file: PathBuf },
+    /// Write a playlist to an m3u file.
+    Export { name: String, file: PathBuf },
 }
 
 fn parse_volume(value: &str) -> std::result::Result<f32, String> {
@@ -307,6 +345,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Some(Command::Play {
             query,
             video,
+            terminal,
             from,
             no_resume,
             quality,
@@ -327,6 +366,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                         start: from,
                         resume: !no_resume,
                         quality,
+                        terminal,
                         volume: cli.volume,
                         no_cache: cli.no_cache,
                     },
@@ -384,7 +424,16 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 queue_add(&config, &reporter, &query, cli.source, cli.no_cache)
             }
             QueueCommand::List => send(&reporter, request("queue_list")),
+            QueueCommand::Shuffle => send(&reporter, request("shuffle")),
         },
+        Some(Command::Playlist { command }) => playlist_command(
+            &config,
+            &reporter,
+            command,
+            cli.source,
+            cli.volume,
+            cli.no_cache,
+        ),
         Some(Command::Pause) => send(&reporter, request("pause")),
         Some(Command::Resume) => send(&reporter, request("resume")),
         Some(Command::Next) => send(&reporter, request("next")),
@@ -741,6 +790,285 @@ fn queue_add(
     send(reporter, request)
 }
 
+fn playlist_command(
+    config: &Config,
+    reporter: &Reporter,
+    command: PlaylistCommand,
+    source: Source,
+    volume: Option<f32>,
+    no_cache: bool,
+) -> Result<(), Failure> {
+    match command {
+        PlaylistCommand::List => {
+            let names = playlist::list().map_err(|error| contextual(EXIT_FAILURE, error))?;
+            reporter.emit(json!({
+                "event": "playlist_list",
+                "playlists": &names,
+            }));
+            if !reporter.is_json() {
+                if names.is_empty() {
+                    output::line("No playlists.");
+                }
+                for name in &names {
+                    output::line(clean_line(name));
+                }
+            }
+            Ok(())
+        }
+        PlaylistCommand::Show { name } => {
+            let path = playlist_file(&name)?;
+            let entries = playlist::read(&path).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            reporter.emit(json!({
+                "event": "playlist",
+                "name": clean_line(&name),
+                "path": path.display().to_string(),
+                "entries": entries.iter().map(playlist_entry_json).collect::<Vec<_>>(),
+            }));
+            if !reporter.is_json() {
+                if entries.is_empty() {
+                    output::line("Playlist is empty.");
+                }
+                for (index, entry) in entries.iter().enumerate() {
+                    output::line(format!(
+                        "{}. {}  {}",
+                        index + 1,
+                        describe_playlist_entry(entry),
+                        clean_line(&entry.location)
+                    ));
+                }
+            }
+            Ok(())
+        }
+        PlaylistCommand::Play { name, shuffle } => {
+            let path = playlist_file(&name)?;
+            let mut entries =
+                playlist::read(&path).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            if shuffle {
+                fastrand::shuffle(&mut entries);
+            }
+            let tracks = playlist_tracks(reporter, &path, entries)?;
+            let mut request = request("play_queue");
+            request.tracks = Some(tracks);
+            request.volume = volume;
+            send(reporter, request)
+        }
+        PlaylistCommand::Save { name } => {
+            let queue = daemon_queue()?;
+            if queue.is_empty() {
+                return Err(Failure::new(EXIT_NO_MATCH, "queue is empty"));
+            }
+            let entries: Vec<playlist::Entry> = queue
+                .iter()
+                .map(|track| playlist::Entry {
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    duration_ms: track.duration_ms,
+                    location: if track.source == "youtube" {
+                        track.url.clone().unwrap_or_else(|| track.path.clone())
+                    } else {
+                        track.path.clone()
+                    },
+                })
+                .collect();
+            let path =
+                playlist::path_for(&name).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            playlist::write(&path, &entries).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            reporter.emit(json!({
+                "event": "playlist_save",
+                "name": clean_line(&name),
+                "path": path.display().to_string(),
+                "entries": entries.len(),
+            }));
+            if !reporter.is_json() {
+                output::line(format!(
+                    "Saved {} entries to {}",
+                    entries.len(),
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        PlaylistCommand::Add { name, query } => {
+            let resolved = resolve(config, reporter, &query, source, no_cache)?;
+            let entry = match resolved {
+                Resolved::Local(track) => playlist::Entry {
+                    title: track.title,
+                    artist: track.artist,
+                    duration_ms: track.duration_ms,
+                    location: track.path,
+                },
+                Resolved::Remote(remote) => playlist::Entry {
+                    title: remote.title,
+                    artist: remote.channel,
+                    duration_ms: remote.duration_ms,
+                    location: remote.url,
+                },
+            };
+            let path = playlist::add_entry(&name, entry.clone())
+                .map_err(|error| contextual(EXIT_FAILURE, error))?;
+            reporter.emit(json!({
+                "event": "playlist_add",
+                "name": clean_line(&name),
+                "path": path.display().to_string(),
+                "entry": playlist_entry_json(&entry),
+            }));
+            if !reporter.is_json() {
+                output::line(format!(
+                    "Added {} to {}",
+                    describe_playlist_entry(&entry),
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        PlaylistCommand::Remove { name, index } => {
+            let removed = playlist::remove_entry(&name, index)
+                .map_err(|error| contextual(EXIT_FAILURE, error))?;
+            reporter.emit(json!({
+                "event": "playlist_remove",
+                "name": clean_line(&name),
+                "entry": playlist_entry_json(&removed),
+            }));
+            if !reporter.is_json() {
+                output::line(format!("Removed {}", describe_playlist_entry(&removed)));
+            }
+            Ok(())
+        }
+        PlaylistCommand::Delete { name } => {
+            let path = playlist::delete(&name).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            reporter.emit(json!({
+                "event": "playlist_delete",
+                "name": clean_line(&name),
+                "path": path.display().to_string(),
+            }));
+            if !reporter.is_json() {
+                output::line(format!("Deleted {}", path.display()));
+            }
+            Ok(())
+        }
+        PlaylistCommand::Import { file } => {
+            let path = playlist::import(&file).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            reporter.emit(json!({
+                "event": "playlist_import",
+                "source": file.display().to_string(),
+                "path": path.display().to_string(),
+            }));
+            if !reporter.is_json() {
+                output::line(format!("Imported {}", path.display()));
+            }
+            Ok(())
+        }
+        PlaylistCommand::Export { name, file } => {
+            playlist::export(&name, &file).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            reporter.emit(json!({
+                "event": "playlist_export",
+                "name": clean_line(&name),
+                "path": file.display().to_string(),
+            }));
+            if !reporter.is_json() {
+                output::line(format!("Exported {}", file.display()));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn playlist_file(name: &str) -> Result<PathBuf, Failure> {
+    if name.ends_with(".m3u") || name.contains(['/', '\\']) {
+        let candidate = Path::new(name);
+        if candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+    playlist::path_for(name).map_err(|error| contextual(EXIT_FAILURE, error))
+}
+
+fn playlist_tracks(
+    reporter: &Reporter,
+    path: &Path,
+    entries: Vec<playlist::Entry>,
+) -> Result<Vec<QueueTrack>, Failure> {
+    let base = path.parent();
+    let mut tracks = Vec::new();
+    for entry in entries {
+        if is_web_url(&entry.location) {
+            let remote =
+                youtube::info(&entry.location).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            let file = youtube::fetch(&remote).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            tracks.push(QueueTrack {
+                title: remote.title,
+                artist: remote.channel,
+                album: String::new(),
+                duration_ms: remote.duration_ms,
+                path: file.display().to_string(),
+                source: "youtube".to_string(),
+                url: Some(remote.url),
+            });
+            continue;
+        }
+
+        let mut location = PathBuf::from(&entry.location);
+        if location.is_relative()
+            && let Some(base) = base
+        {
+            location = base.join(location);
+        }
+        if !location.is_file() {
+            reporter.note(&format!(
+                "Skipping missing playlist entry {}",
+                location.display()
+            ));
+            continue;
+        }
+        match index::track_for_path(&location) {
+            Some(track) => tracks.push(local_queue_track(&track)),
+            None => reporter.note(&format!(
+                "Skipping unreadable playlist entry {}",
+                location.display()
+            )),
+        }
+    }
+    if tracks.is_empty() {
+        return Err(Failure::new(
+            EXIT_NO_MATCH,
+            format!("playlist {} has no playable entries", path.display()),
+        ));
+    }
+    Ok(tracks)
+}
+
+fn daemon_queue() -> Result<Vec<QueueTrack>, Failure> {
+    let response =
+        daemon::request(request("queue_list")).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    if !response.ok {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            response
+                .error
+                .unwrap_or_else(|| "the daemon rejected the command".to_string()),
+        ));
+    }
+    Ok(response.queue.unwrap_or_default())
+}
+
+fn playlist_entry_json(entry: &playlist::Entry) -> serde_json::Value {
+    json!({
+        "title": clean_line(&entry.title),
+        "artist": clean_line(&entry.artist),
+        "duration_ms": entry.duration_ms,
+        "location": clean_line(&entry.location),
+    })
+}
+
+fn describe_playlist_entry(entry: &playlist::Entry) -> String {
+    let description = if entry.artist.is_empty() {
+        entry.title.clone()
+    } else {
+        format!("{} - {}", entry.title, entry.artist)
+    };
+    clean_line(&description)
+}
+
 fn resolve_track(
     config: &Config,
     reporter: &Reporter,
@@ -909,6 +1237,7 @@ struct VideoRequest<'a> {
     start: Option<String>,
     resume: bool,
     quality: Option<u32>,
+    terminal: bool,
     volume: Option<f32>,
     no_cache: bool,
 }
@@ -921,6 +1250,7 @@ fn play_video(reporter: &Reporter, request: VideoRequest<'_>) -> Result<(), Fail
         start,
         resume,
         quality,
+        terminal,
         volume,
         no_cache,
     } = request;
@@ -979,6 +1309,7 @@ fn play_video(reporter: &Reporter, request: VideoRequest<'_>) -> Result<(), Fail
         start,
         resume,
         quality,
+        terminal,
         volume,
         watch_later: config::cache_dir().join("watch_later"),
     };
@@ -1128,6 +1459,7 @@ fn request(command: &str) -> Request {
         token: String::new(),
         command: command.to_string(),
         track: None,
+        tracks: None,
         volume: None,
         mode: None,
         position: None,
@@ -1363,6 +1695,31 @@ mod tests {
                 filter: Some(filter),
                 paths: true,
             }) if filter == "talk"
+        ));
+        let cli = Cli::try_parse_from(["media-player", "queue", "shuffle"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Queue {
+                command: QueueCommand::Shuffle
+            })
+        ));
+        let cli = Cli::try_parse_from(["media-player", "playlist", "play", "chill", "--shuffle"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Playlist {
+                command: PlaylistCommand::Play { name, shuffle: true }
+            }) if name == "chill"
+        ));
+        let cli =
+            Cli::try_parse_from(["media-player", "play", "clip", "--video", "--terminal"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Play {
+                video: true,
+                terminal: true,
+                ..
+            })
         ));
         let cli = Cli::try_parse_from(["media-player", "seek", "1:20"]).unwrap();
         assert!(matches!(

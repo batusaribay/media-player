@@ -217,6 +217,19 @@ fn probe_video(path: &Path, size: u64, mtime: u64) -> Track {
     }
 }
 
+/// Read one audio file for a playlist entry that may sit outside the library.
+pub fn track_for_path(path: &Path) -> Option<Track> {
+    let metadata = fs::metadata(path).ok()?;
+    let size = metadata.len();
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    Some(probe(path, size, mtime))
+}
+
 fn probe(path: &Path, size: u64, mtime: u64) -> Track {
     let mut title = String::new();
     let mut artist = String::new();

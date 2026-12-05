@@ -24,7 +24,9 @@ yt-dlp, capped at 1080p unless `--quality` is given.
 Audio goes to a loopback daemon over a small JSON protocol. The daemon owns
 rodio playback, the queue, loop mode, and volume, so the command exits and the
 music continues; `next`, `pause`, `queue add`, and `loop` operate on it. It
-starts on first use, keeps the queue in memory, and exits with `quit`. The
+starts on first use and exits with `quit`. The queue, current track, and
+position are saved to `~/.cache/media-player/queue.json`, so a restart resumes
+the session. `queue shuffle` randomizes the tracks after the current one. The
 daemon listens only on loopback and requires the token in
 `~/.cache/media-player/daemon.json`.
 
@@ -33,10 +35,16 @@ starts playback when nothing is playing. `search --source auto` puts a confident
 local match first and otherwise leads with YouTube, so a loose local file cannot
 hide live streams. There is no autoplay or recommendation engine.
 
+Playlists are m3u files under `~/.config/media-player/playlists`. They import
+and export with mpv and VLC; local entries store paths and YouTube entries
+store URLs, which are downloaded when the playlist plays. `playlist save`
+writes the current queue, and `playlist play --shuffle` loads one shuffled.
+
 `play --video` resolves a URL, a local video path, a name in the video index, or
 the best YouTube match and runs mpv with a private watch-later directory, so
 closing the window resumes where you stopped; `--no-resume` starts over and
-`--from` starts at a given time. Local videos are tried first, and
+`--from` starts at a given time. `--terminal` renders through mpv in the
+terminal instead of a window. Local videos are tried first, and
 `--source youtube` skips them. `radio` plays an Icecast, Shoutcast, HLS, or
 YouTube live URL through mpv in audio-only mode, with named stations from the
 config. The index cache, downloaded audio, video resume state, and daemon state
@@ -56,6 +64,7 @@ Commands:
   radio     Play an internet radio stream or a configured station
   save      Save a YouTube track or video to the local library
   queue     Manage the queue
+  playlist  Manage saved playlists
   pause     Pause playback
   resume    Resume playback
   next      Play the next track
@@ -95,12 +104,18 @@ media-player play --video "a video essay"
 media-player play --video ~/Videos/talk.mp4
 media-player play --video https://www.youtube.com/watch?v=... --quality 720
 media-player play --video "a long talk" --from 12:30
+media-player play --video "a long talk" --terminal
 media-player save "kind of blue"
 media-player save --video "a documentary"
 media-player save --video "a documentary" --quality 720
 media-player save --to ~/Music/Jazz
 media-player queue add "kind of blue"
 media-player queue list
+media-player queue shuffle
+media-player playlist save chill
+media-player playlist play chill --shuffle
+media-player playlist list
+media-player playlist import ~/Music/lists/roadtrip.m3u
 media-player loop queue
 media-player status
 media-player seek 1:20
