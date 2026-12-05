@@ -1,6 +1,6 @@
 [package]
 name = "media-player"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A Rust CLI to play audio, video, and radio from local files or the web"
