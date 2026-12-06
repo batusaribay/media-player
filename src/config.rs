@@ -1,5 +1,5 @@
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -220,13 +220,15 @@ fn cache_base() -> PathBuf {
 }
 
 pub fn expand(path: &str) -> PathBuf {
-    if path == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
+    expand_path(Path::new(path))
+}
+
+/// Expand a leading `~` without converting the rest through a lossy string.
+pub fn expand_path(path: &Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~") {
         return home_dir().join(rest);
     }
-    PathBuf::from(path)
+    path.to_path_buf()
 }
 
 fn home_dir() -> PathBuf {

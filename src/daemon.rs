@@ -159,18 +159,10 @@ impl Daemon {
         if track.path.is_empty() {
             bail!("track has no playable path");
         }
-        {
-            let volume = self.volume;
-            let playback = self.playback()?;
-            playback.set_volume(volume);
-            playback.play(PathBuf::from(&track.path).as_path())?;
-        }
-        {
-            let volume = self.volume;
-            let playback = self.playback()?;
-            playback.set_volume(volume);
-            playback.play(PathBuf::from(&track.path).as_path())?;
-        }
+        let volume = self.volume;
+        let playback = self.playback()?;
+        playback.set_volume(volume);
+        playback.play(PathBuf::from(&track.path).as_path())?;
         self.current = Some(index);
         self.active = true;
         self.resume_position_ms = 0;

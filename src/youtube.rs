@@ -324,7 +324,10 @@ fn save_name(remote: &Remote) -> String {
     } else {
         format!("{artist} - {title}")
     };
-    let stem: String = stem.chars().take(160).collect();
+    let mut stem: String = stem.chars().take(160).collect();
+    while stem.len() > 160 {
+        stem.pop();
+    }
     let stem = stem.trim_matches(|character: char| character == ' ' || character == '.');
     if stem.is_empty() {
         remote.id.clone()

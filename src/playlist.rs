@@ -125,7 +125,18 @@ pub fn write(path: &Path, entries: &[Entry]) -> Result<()> {
             clean(location)
         ));
     }
-    fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, text)
+        .with_context(|| format!("failed to write {}", temporary.display()))?;
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("failed to replace {}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn import(source: &Path) -> Result<PathBuf> {

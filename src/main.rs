@@ -1439,7 +1439,7 @@ fn save(config: &Config, reporter: &Reporter, request: SaveRequest) -> Result<()
 
     let dir = request
         .to
-        .map(|path| config::expand(&path.to_string_lossy()))
+        .map(|path| config::expand_path(&path))
         .unwrap_or_else(|| {
             if request.video {
                 config.video_dir()
