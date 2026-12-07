@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config;
 use crate::media::{self, Action};
 use crate::player::Playback;
+use crate::youtube;
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
@@ -25,6 +27,9 @@ pub struct Track {
     pub source: String,
     #[serde(default)]
     pub url: Option<String>,
+    /// Search text used to resolve a track that has no local path yet.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]
@@ -97,6 +102,8 @@ pub struct Status {
     pub loop_mode: LoopMode,
     pub queue_len: usize,
     pub queue_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,6 +123,12 @@ struct QueueState {
     loop_mode: LoopMode,
 }
 
+struct Prefetch {
+    index: usize,
+    generation: u64,
+    receiver: Receiver<Result<Track>>,
+}
+
 struct Daemon {
     queue: Vec<Track>,
     current: Option<usize>,
@@ -126,6 +139,9 @@ struct Daemon {
     resume_position_ms: u64,
     dirty: bool,
     token: String,
+    note: Option<String>,
+    generation: u64,
+    prefetch: Option<Prefetch>,
 }
 
 impl Daemon {
@@ -140,6 +156,9 @@ impl Daemon {
             resume_position_ms: 0,
             dirty: false,
             token,
+            note: None,
+            generation: 0,
+            prefetch: None,
         }
     }
 
@@ -156,18 +175,148 @@ impl Daemon {
             .get(index)
             .cloned()
             .ok_or_else(|| anyhow!("queue index {index} is out of range"))?;
-        if track.path.is_empty() {
-            bail!("track has no playable path");
-        }
+        let track = if track.path.is_empty() {
+            match self.take_prefetch(index) {
+                Some(Ok(track)) => track,
+                Some(Err(_)) | None => Self::resolve_lazy(&track)?,
+            }
+        } else {
+            track
+        };
         let volume = self.volume;
-        let playback = self.playback()?;
-        playback.set_volume(volume);
-        playback.play(PathBuf::from(&track.path).as_path())?;
+        {
+            let playback = self.playback()?;
+            playback.set_volume(volume);
+            playback.play(Path::new(&track.path))?;
+        }
+        self.queue[index] = track;
         self.current = Some(index);
         self.active = true;
         self.resume_position_ms = 0;
+        self.note = None;
         self.dirty = true;
+        self.spawn_prefetch();
         Ok(())
+    }
+
+    /// Turn a track that only knows its search text into a downloaded file.
+    fn resolve_lazy(track: &Track) -> Result<Track> {
+        let query = track
+            .query
+            .as_deref()
+            .ok_or_else(|| anyhow!("track has no playable path"))?;
+        let results = youtube::search(query, 5)?;
+        let remote = youtube::best_match(results, track.duration_ms)
+            .ok_or_else(|| anyhow!("no YouTube match for \"{query}\""))?;
+        let path = youtube::fetch(&remote)?;
+        let mut resolved = track.clone();
+        resolved.path = path.display().to_string();
+        resolved.url = Some(remote.url);
+        resolved.duration_ms = remote.duration_ms;
+        resolved.source = "youtube".to_string();
+        resolved.query = None;
+        Ok(resolved)
+    }
+
+    /// Wait for the prefetch that is already working on this index, if any.
+    fn take_prefetch(&mut self, index: usize) -> Option<Result<Track>> {
+        let prefetch = self.prefetch.as_ref()?;
+        if prefetch.index != index {
+            return None;
+        }
+        let prefetch = self.prefetch.take()?;
+        Some(
+            prefetch
+                .receiver
+                .recv()
+                .unwrap_or_else(|_| Err(anyhow!("prefetch stopped without a result"))),
+        )
+    }
+
+    fn spawn_prefetch(&mut self) {
+        if self.prefetch.is_some() {
+            return;
+        }
+        let Some(index) = next_index(self.current, self.queue.len(), self.loop_mode) else {
+            return;
+        };
+        let Some(track) = self.queue.get(index).cloned() else {
+            return;
+        };
+        if !track.path.is_empty() || track.query.is_none() {
+            return;
+        }
+        let generation = self.generation;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(Self::resolve_lazy(&track));
+        });
+        self.prefetch = Some(Prefetch {
+            index,
+            generation,
+            receiver,
+        });
+    }
+
+    fn collect_prefetch(&mut self) {
+        let Some(prefetch) = self.prefetch.take() else {
+            return;
+        };
+        match prefetch.receiver.try_recv() {
+            Ok(Ok(track)) => {
+                if prefetch.generation == self.generation
+                    && let Some(slot) = self.queue.get_mut(prefetch.index)
+                {
+                    *slot = track;
+                    self.dirty = true;
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(TryRecvError::Empty) => {
+                self.prefetch = Some(prefetch);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {}
+        }
+        self.spawn_prefetch();
+    }
+
+    /// Start at an index and skip tracks that cannot be resolved or played.
+    fn play_from(&mut self, start: usize) -> Result<()> {
+        let mut index = Some(start);
+        let mut skipped: Vec<String> = Vec::new();
+        let mut last_error = None;
+        while let Some(candidate) = index {
+            if candidate >= self.queue.len() || skipped.len() >= self.queue.len() {
+                break;
+            }
+            let label = self
+                .queue
+                .get(candidate)
+                .map(track_label)
+                .unwrap_or_default();
+            match self.play_index(candidate) {
+                Ok(()) => {
+                    if !skipped.is_empty() {
+                        self.note = Some(skipped_note(&skipped));
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    skipped.push(format!("{label}: {error}"));
+                    last_error = Some(error);
+                    self.current = Some(candidate);
+                    index = next_index(Some(candidate), self.queue.len(), LoopMode::Off);
+                }
+            }
+        }
+        self.active = false;
+        self.resume_position_ms = 0;
+        self.dirty = true;
+        if !skipped.is_empty() {
+            self.note = Some(could_not_play_note(&skipped));
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("playlist is empty")))
     }
 
     fn start(&mut self, track: Track, volume: Option<f32>) -> Result<()> {
@@ -185,17 +334,28 @@ impl Daemon {
         self.current = None;
         self.active = false;
         self.resume_position_ms = 0;
+        self.note = None;
+        self.generation += 1;
+        self.prefetch = None;
         if let Some(playback) = &self.playback {
             playback.stop();
         }
-        self.play_index(0)
+        self.play_from(0)
     }
 
-    fn add(&mut self, track: Track) -> Result<()> {
-        self.queue.push(track);
+    fn add_many(&mut self, tracks: Vec<Track>) -> Result<()> {
+        if tracks.is_empty() {
+            bail!("queue_add needs a track");
+        }
+        let start = self.queue.len();
+        self.queue.extend(tracks);
+        self.generation += 1;
+        self.prefetch = None;
         self.dirty = true;
         if !self.active {
-            self.play_index(self.queue.len() - 1)?;
+            self.play_from(start)?;
+        } else {
+            self.spawn_prefetch();
         }
         Ok(())
     }
@@ -207,7 +367,10 @@ impl Daemon {
         let start = self.current.map(|index| index + 1).unwrap_or(0);
         if start < self.queue.len() {
             fastrand::shuffle(&mut self.queue[start..]);
+            self.generation += 1;
+            self.prefetch = None;
             self.dirty = true;
+            self.spawn_prefetch();
         }
         Ok(())
     }
@@ -250,7 +413,7 @@ impl Daemon {
     fn next(&mut self) -> Result<()> {
         let index = next_index(self.current, self.queue.len(), self.loop_mode)
             .ok_or_else(|| anyhow!("end of queue"))?;
-        self.play_index(index)
+        self.play_from(index)
     }
 
     fn previous(&mut self) -> Result<()> {
@@ -291,6 +454,8 @@ impl Daemon {
         self.resume_position_ms = state.position_ms;
         self.loop_mode = state.loop_mode;
         self.active = false;
+        self.generation += 1;
+        self.prefetch = None;
     }
 
     fn save_queue_state(&mut self) -> Result<()> {
@@ -408,15 +573,35 @@ impl Daemon {
         {
             return self.play_index(index);
         }
-        match next_index(self.current, self.queue.len(), self.loop_mode) {
-            Some(index) => self.play_index(index),
-            None => {
-                self.active = false;
-                self.resume_position_ms = 0;
-                self.dirty = true;
-                Ok(())
+        let attempts = self.queue.len().max(1);
+        let mut index = self.current;
+        let mut skipped: Vec<String> = Vec::new();
+        for _ in 0..attempts {
+            let Some(next) = next_index(index, self.queue.len(), self.loop_mode) else {
+                break;
+            };
+            let label = self.queue.get(next).map(track_label).unwrap_or_default();
+            match self.play_index(next) {
+                Ok(()) => {
+                    if !skipped.is_empty() {
+                        self.note = Some(skipped_note(&skipped));
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    skipped.push(format!("{label}: {error}"));
+                    self.current = Some(next);
+                    index = Some(next);
+                }
             }
         }
+        self.active = false;
+        self.resume_position_ms = 0;
+        self.dirty = true;
+        if !skipped.is_empty() {
+            self.note = Some(could_not_play_note(&skipped));
+        }
+        Ok(())
     }
 
     fn status(&self) -> Status {
@@ -442,6 +627,7 @@ impl Daemon {
             loop_mode: self.loop_mode,
             queue_len: self.queue.len(),
             queue_index: self.current,
+            note: self.note.clone(),
         }
     }
 
@@ -461,11 +647,14 @@ impl Daemon {
                 let tracks = request.tracks.unwrap_or_default();
                 self.play_queue(tracks, request.volume).map(|()| false)
             }
-            "queue_add" => request
-                .track
-                .ok_or_else(|| anyhow!("queue_add needs a track"))
-                .and_then(|track| self.add(track))
-                .map(|()| false),
+            "queue_add" => {
+                let tracks = match (request.tracks, request.track) {
+                    (Some(tracks), _) => tracks,
+                    (None, Some(track)) => vec![track],
+                    (None, None) => Vec::new(),
+                };
+                self.add_many(tracks).map(|()| false)
+            }
             "shuffle" => self.shuffle().map(|()| false),
             "pause" => self.pause().map(|()| false),
             "resume" => self.resume().map(|()| false),
@@ -599,6 +788,30 @@ pub fn previous_index(current: Option<usize>, len: usize, mode: LoopMode) -> Opt
     }
 }
 
+fn track_label(track: &Track) -> String {
+    if track.artist.is_empty() {
+        track.title.clone()
+    } else {
+        format!("{} - {}", track.title, track.artist)
+    }
+}
+
+fn skipped_note(skipped: &[String]) -> String {
+    format!(
+        "skipped {} track(s), last error: {}",
+        skipped.len(),
+        skipped.last().map(String::as_str).unwrap_or_default()
+    )
+}
+
+fn could_not_play_note(skipped: &[String]) -> String {
+    format!(
+        "could not play {} track(s), last error: {}",
+        skipped.len(),
+        skipped.last().map(String::as_str).unwrap_or_default()
+    )
+}
+
 pub fn run() -> Result<()> {
     let config = config::Config::load()?;
     let state_path = state_path();
@@ -650,6 +863,8 @@ pub fn run() -> Result<()> {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) => eprintln!("media-player daemon: accept: {error}"),
         }
+
+        daemon.collect_prefetch();
 
         if daemon.active
             && daemon
@@ -755,7 +970,7 @@ fn exchange(port: u16, request: &Request) -> Result<Response> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .context("cannot reach daemon")?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let text = serde_json::to_string(request)?;
@@ -1022,6 +1237,15 @@ mod tests {
     }
 
     #[test]
+    fn old_queue_tracks_load_without_a_query() {
+        let track: Track = serde_json::from_str(
+            r#"{"title":"a","artist":"b","album":"c","duration_ms":1,"path":"/tmp/a.mp3","source":"local"}"#,
+        )
+        .unwrap();
+        assert!(track.query.is_none());
+    }
+
+    #[test]
     fn loop_mode_labels() {
         assert_eq!(LoopMode::Off.label(), "off");
         assert_eq!(LoopMode::Track.label(), "track");
@@ -1037,6 +1261,7 @@ mod tests {
             path: format!("/tmp/{title}.mp3"),
             source: "local".to_string(),
             url: None,
+            query: None,
         }
     }
 

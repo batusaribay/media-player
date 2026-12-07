@@ -6,6 +6,7 @@ mod media;
 mod output;
 mod player;
 mod playlist;
+mod spotify;
 mod video;
 mod youtube;
 
@@ -29,7 +30,7 @@ const EXIT_USAGE: u8 = 2;
 #[command(
     name = "media-player",
     version,
-    about = "A Rust CLI to play audio and video from local files or YouTube",
+    about = "A Rust CLI to play audio and video from local files, YouTube, or Spotify links",
     styles = clap::builder::Styles::plain(),
 )]
 struct Cli {
@@ -688,6 +689,12 @@ fn search(
     if query.is_empty() {
         return Err(Failure::usage("empty query"));
     }
+    if let Some(link) = spotify::parse(query) {
+        return search_spotify(reporter, query, &link);
+    }
+    if spotify::looks_like_link(query) {
+        return Err(spotify_link_error(query));
+    }
     let limit = limit.max(1);
     let remote_allowed =
         matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled);
@@ -809,6 +816,185 @@ fn search(
     Ok(())
 }
 
+fn spotify_link_error(query: &str) -> Failure {
+    Failure::usage(format!(
+        "unsupported Spotify link \"{query}\"; paste the full open.spotify.com link for a track, album, playlist, or artist"
+    ))
+}
+
+fn search_text(artist: &str, title: &str) -> String {
+    let artist = artist.trim();
+    let title = title.trim();
+    if artist.is_empty() {
+        title.to_string()
+    } else if title.is_empty() {
+        artist.to_string()
+    } else {
+        format!("{artist} {title}")
+    }
+}
+
+fn describe_spotify_track(track: &spotify::Track) -> String {
+    if track.artist.is_empty() {
+        clean_line(&track.title)
+    } else {
+        clean_line(&format!("{} - {}", track.title, track.artist))
+    }
+}
+
+fn describe_spotify(collection: &spotify::Collection) -> String {
+    match collection.kind {
+        spotify::Kind::Track => collection
+            .tracks
+            .first()
+            .map(describe_spotify_track)
+            .unwrap_or_default(),
+        kind => format!(
+            "Spotify {}: {} ({} tracks)",
+            kind.label(),
+            clean_line(&collection.name),
+            collection.tracks.len()
+        ),
+    }
+}
+
+fn remote_allowed(source: Source, config: &Config) -> bool {
+    matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled)
+}
+
+fn local_tracks_for(
+    config: &Config,
+    source: Source,
+    no_cache: bool,
+) -> Result<Option<Vec<Track>>, Failure> {
+    if matches!(source, Source::Auto | Source::Local) {
+        Ok(Some(local_tracks(config, no_cache)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Turn a Spotify collection into queue entries. Local copies win when they are
+/// confident, and the rest are resolved by the daemon when their turn comes.
+fn spotify_tracks(
+    config: &Config,
+    collection: &spotify::Collection,
+    local: Option<&[Track]>,
+    source: Source,
+) -> Vec<QueueTrack> {
+    let remote = remote_allowed(source, config);
+    let threshold = config.network.fallback_threshold;
+    let album = if collection.kind == spotify::Kind::Album {
+        collection.name.clone()
+    } else {
+        String::new()
+    };
+    let mut tracks = Vec::new();
+    for item in &collection.tracks {
+        if !item.playable {
+            continue;
+        }
+        let query = search_text(&item.artist, &item.title);
+        if let Some(local) = local
+            && let Some((score, track)) = matcher::best(local, &query)
+            && score >= threshold
+        {
+            tracks.push(local_queue_track(track));
+            continue;
+        }
+        if remote {
+            tracks.push(QueueTrack {
+                title: item.title.clone(),
+                artist: item.artist.clone(),
+                album: album.clone(),
+                duration_ms: item.duration_ms,
+                path: String::new(),
+                source: "spotify".to_string(),
+                url: Some(item.url.clone()),
+                query: Some(query),
+            });
+        }
+    }
+    tracks
+}
+
+struct Expanded {
+    kind: Option<spotify::Kind>,
+    name: String,
+    tracks: Vec<QueueTrack>,
+}
+
+fn expand(
+    config: &Config,
+    reporter: &Reporter,
+    query: &str,
+    source: Source,
+    no_cache: bool,
+) -> Result<Expanded, Failure> {
+    let Some(link) = spotify::parse(query) else {
+        if spotify::looks_like_link(query) {
+            return Err(spotify_link_error(query));
+        }
+        let track = resolve_track(config, reporter, query, source, no_cache, true)?;
+        return Ok(Expanded {
+            kind: None,
+            name: String::new(),
+            tracks: vec![track],
+        });
+    };
+
+    let collection = spotify::fetch(&link).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    reporter.note(&describe_spotify(&collection));
+    let local = local_tracks_for(config, source, no_cache)?;
+    let tracks = spotify_tracks(config, &collection, local.as_deref(), source);
+    if tracks.is_empty() {
+        let message = if source == Source::Local {
+            format!("no local match for this Spotify {}", link.kind.label())
+        } else {
+            format!("no playable tracks in this Spotify {}", link.kind.label())
+        };
+        return Err(Failure::new(EXIT_NO_MATCH, message));
+    }
+    Ok(Expanded {
+        kind: Some(collection.kind),
+        name: collection.name.clone(),
+        tracks,
+    })
+}
+
+fn search_spotify(reporter: &Reporter, query: &str, link: &spotify::Link) -> Result<(), Failure> {
+    let collection = spotify::fetch(link).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    reporter.emit(json!({
+        "event": "search",
+        "query": query,
+        "source": "spotify",
+        "kind": collection.kind.label(),
+        "name": &collection.name,
+        "results": collection.tracks.iter().enumerate().map(|(position, track)| json!({
+            "rank": position + 1,
+            "title": &track.title,
+            "artist": &track.artist,
+            "duration_ms": track.duration_ms,
+            "url": &track.url,
+            "source": "spotify",
+            "playable": track.playable,
+        })).collect::<Vec<_>>(),
+    }));
+    if !reporter.is_json() {
+        for (position, track) in collection.tracks.iter().enumerate() {
+            let state = if track.playable { "" } else { "  unplayable" };
+            output::line(format!(
+                "{}. {}  {}  {}{state}",
+                position + 1,
+                describe_spotify_track(track),
+                format_duration(track.duration_ms),
+                clean_line(&track.url)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn play_query(
     config: &Config,
     reporter: &Reporter,
@@ -823,26 +1009,47 @@ fn play_query(
         return Err(Failure::usage("empty query"));
     }
 
-    let track = resolve_track(config, reporter, query, source, no_cache, !duration_only)?;
+    let expanded = expand(config, reporter, query, source, no_cache)?;
 
     if duration_only {
-        reporter.emit(json!({
-            "event": "duration",
-            "source": &track.source,
-            "title": &track.title,
-            "artist": &track.artist,
-            "duration_ms": track.duration_ms,
-            "path": &track.path,
-            "url": &track.url,
-        }));
-        if !reporter.is_json() {
-            output::line(format_duration(track.duration_ms));
+        if expanded.tracks.len() == 1 {
+            let track = &expanded.tracks[0];
+            reporter.emit(json!({
+                "event": "duration",
+                "source": &track.source,
+                "title": &track.title,
+                "artist": &track.artist,
+                "duration_ms": track.duration_ms,
+                "path": &track.path,
+                "url": &track.url,
+            }));
+            if !reporter.is_json() {
+                output::line(format_duration(track.duration_ms));
+            }
+        } else {
+            let duration_ms: u64 = expanded.tracks.iter().map(|track| track.duration_ms).sum();
+            reporter.emit(json!({
+                "event": "duration",
+                "source": "spotify",
+                "kind": expanded.kind.map(|kind| kind.label()),
+                "name": &expanded.name,
+                "tracks": expanded.tracks.len(),
+                "duration_ms": duration_ms,
+            }));
+            if !reporter.is_json() {
+                output::line(format_duration(duration_ms));
+            }
         }
         return Ok(());
     }
 
-    let mut request = request("play");
-    request.track = Some(track);
+    let single = expanded.tracks.len() == 1;
+    let mut request = request(if single { "play" } else { "play_queue" });
+    if single {
+        request.track = expanded.tracks.into_iter().next();
+    } else {
+        request.tracks = Some(expanded.tracks);
+    }
     request.volume = volume;
     send(reporter, request)
 }
@@ -859,9 +1066,9 @@ fn queue_add(
         return Err(Failure::usage("empty query"));
     }
 
-    let track = resolve_track(config, reporter, query, source, no_cache, true)?;
+    let expanded = expand(config, reporter, query, source, no_cache)?;
     let mut request = request("queue_add");
-    request.track = Some(track);
+    request.tracks = Some(expanded.tracks);
     send(reporter, request)
 }
 
@@ -921,7 +1128,7 @@ fn playlist_command(
             if shuffle {
                 fastrand::shuffle(&mut entries);
             }
-            let tracks = playlist_tracks(reporter, &path, entries)?;
+            let tracks = playlist_tracks(config, reporter, &path, entries, source, no_cache)?;
             let mut request = request("play_queue");
             request.tracks = Some(tracks);
             request.volume = volume;
@@ -938,10 +1145,11 @@ fn playlist_command(
                     title: track.title.clone(),
                     artist: track.artist.clone(),
                     duration_ms: track.duration_ms,
-                    location: if track.source == "youtube" {
-                        track.url.clone().unwrap_or_else(|| track.path.clone())
-                    } else {
-                        track.path.clone()
+                    location: match track.source.as_str() {
+                        "youtube" | "spotify" => {
+                            track.url.clone().unwrap_or_else(|| track.path.clone())
+                        }
+                        _ => track.path.clone(),
                     },
                 })
                 .collect();
@@ -964,6 +1172,48 @@ fn playlist_command(
             Ok(())
         }
         PlaylistCommand::Add { name, query } => {
+            if let Some(link) = spotify::parse(&query) {
+                let collection =
+                    spotify::fetch(&link).map_err(|error| contextual(EXIT_FAILURE, error))?;
+                let entries: Vec<playlist::Entry> = collection
+                    .tracks
+                    .iter()
+                    .filter(|track| track.playable)
+                    .map(|track| playlist::Entry {
+                        title: track.title.clone(),
+                        artist: track.artist.clone(),
+                        duration_ms: track.duration_ms,
+                        location: track.url.clone(),
+                    })
+                    .collect();
+                if entries.is_empty() {
+                    return Err(Failure::new(
+                        EXIT_NO_MATCH,
+                        format!("Spotify {} has no playable tracks", link.kind.label()),
+                    ));
+                }
+                let path = playlist::add_entries(&name, &entries)
+                    .map_err(|error| contextual(EXIT_FAILURE, error))?;
+                reporter.emit(json!({
+                    "event": "playlist_add",
+                    "name": clean_line(&name),
+                    "path": path.display().to_string(),
+                    "entries": entries.len(),
+                }));
+                if !reporter.is_json() {
+                    output::line(format!(
+                        "Added {} track(s) from Spotify {} {} to {}",
+                        entries.len(),
+                        link.kind.label(),
+                        clean_line(&collection.name),
+                        path.display()
+                    ));
+                }
+                return Ok(());
+            }
+            if spotify::looks_like_link(&query) {
+                return Err(spotify_link_error(&query));
+            }
             let resolved = resolve(config, reporter, &query, source, no_cache)?;
             let entry = match resolved {
                 Resolved::Local(track) => playlist::Entry {
@@ -1059,13 +1309,51 @@ fn playlist_file(name: &str) -> Result<PathBuf, Failure> {
 }
 
 fn playlist_tracks(
+    config: &Config,
     reporter: &Reporter,
     path: &Path,
     entries: Vec<playlist::Entry>,
+    source: Source,
+    no_cache: bool,
 ) -> Result<Vec<QueueTrack>, Failure> {
     let base = path.parent();
+    let mut local: Option<Vec<Track>> = None;
     let mut tracks = Vec::new();
     for entry in entries {
+        if let Some(link) = spotify::parse(&entry.location) {
+            if local.is_none() && matches!(source, Source::Auto | Source::Local) {
+                local = Some(local_tracks(config, no_cache)?);
+            }
+            let collection = if link.kind == spotify::Kind::Track
+                && !entry.title.is_empty()
+                && !entry.artist.is_empty()
+            {
+                // The m3u already carries what the embed would tell us, so a
+                // saved track costs no request.
+                spotify::Collection {
+                    kind: spotify::Kind::Track,
+                    name: entry.title.clone(),
+                    tracks: vec![spotify::Track {
+                        title: entry.title.clone(),
+                        artist: entry.artist.clone(),
+                        duration_ms: entry.duration_ms,
+                        url: entry.location.clone(),
+                        playable: true,
+                    }],
+                }
+            } else {
+                spotify::fetch(&link).map_err(|error| contextual(EXIT_FAILURE, error))?
+            };
+            let resolved = spotify_tracks(config, &collection, local.as_deref(), source);
+            if resolved.is_empty() {
+                reporter.note(&format!(
+                    "Skipping Spotify {} with no playable tracks",
+                    link.kind.label()
+                ));
+            }
+            tracks.extend(resolved);
+            continue;
+        }
         if is_web_url(&entry.location) {
             let remote =
                 youtube::info(&entry.location).map_err(|error| contextual(EXIT_FAILURE, error))?;
@@ -1078,6 +1366,7 @@ fn playlist_tracks(
                 path: file.display().to_string(),
                 source: "youtube".to_string(),
                 url: Some(remote.url),
+                query: None,
             });
             continue;
         }
@@ -1171,6 +1460,7 @@ fn resolve_track(
                 path,
                 source: "youtube".to_string(),
                 url: Some(remote.url),
+                query: None,
             })
         }
     }
@@ -1188,8 +1478,36 @@ fn resolve(
     source: Source,
     no_cache: bool,
 ) -> Result<Resolved, Failure> {
-    let remote_allowed =
-        matches!(source, Source::Youtube) || (source == Source::Auto && config.network.enabled);
+    let mut duration_hint = None;
+    let query = match spotify::parse(query) {
+        Some(link) if link.kind == spotify::Kind::Track => {
+            let collection =
+                spotify::fetch(&link).map_err(|error| contextual(EXIT_FAILURE, error))?;
+            let item = collection
+                .tracks
+                .into_iter()
+                .find(|track| track.playable)
+                .ok_or_else(|| Failure::new(EXIT_NO_MATCH, "this Spotify track is not playable"))?;
+            duration_hint = (item.duration_ms > 0).then_some(item.duration_ms);
+            reporter.note(&format!("Spotify track: {}", describe_spotify_track(&item)));
+            search_text(&item.artist, &item.title)
+        }
+        Some(link) => {
+            return Err(Failure::usage(format!(
+                "{} links need play, queue add, or playlist add; save takes one track",
+                link.kind.label()
+            )));
+        }
+        None => {
+            if spotify::looks_like_link(query) {
+                return Err(spotify_link_error(query));
+            }
+            query.to_string()
+        }
+    };
+    let query = query.as_str();
+
+    let remote_allowed = remote_allowed(source, config);
     let local_allowed = matches!(source, Source::Auto | Source::Local);
 
     if remote_allowed && is_web_url(query) {
@@ -1223,11 +1541,13 @@ fn resolve(
         ));
     }
 
-    let results = youtube::search(query, 1).map_err(|error| contextual(EXIT_FAILURE, error))?;
-    let remote = results
-        .into_iter()
-        .next()
-        .ok_or_else(|| Failure::new(EXIT_NO_MATCH, format!("no YouTube match for \"{query}\"")))?;
+    let limit = if duration_hint.is_some() { 5 } else { 1 };
+    let results = youtube::search(query, limit).map_err(|error| contextual(EXIT_FAILURE, error))?;
+    let remote = match duration_hint {
+        Some(duration_ms) => youtube::best_match(results, duration_ms),
+        None => results.into_iter().next(),
+    }
+    .ok_or_else(|| Failure::new(EXIT_NO_MATCH, format!("no YouTube match for \"{query}\"")))?;
     Ok(Resolved::Remote(remote))
 }
 
@@ -1265,6 +1585,9 @@ fn radio(
         ));
     };
     let station = station.trim();
+    if spotify::looks_like_link(station) {
+        return Err(Failure::usage("Spotify links are not radio streams"));
+    }
     let (name, url) = if let Some(saved) = config.station(station) {
         (saved.name.clone(), saved.url.clone())
     } else if station.starts_with("http://") || station.starts_with("https://") {
@@ -1332,6 +1655,11 @@ fn play_video(reporter: &Reporter, request: VideoRequest<'_>) -> Result<(), Fail
     let query = query.trim();
     if query.is_empty() {
         return Err(Failure::usage("empty query"));
+    }
+    if spotify::looks_like_link(query) {
+        return Err(Failure::usage(
+            "--video takes a video URL or path, not a Spotify link",
+        ));
     }
 
     let (url, title) = if let Some(url) = direct_video_source(query) {
@@ -1526,6 +1854,7 @@ fn local_queue_track(track: &Track) -> QueueTrack {
         path: track.path.clone(),
         source: "local".to_string(),
         url: None,
+        query: None,
     }
 }
 
@@ -1562,6 +1891,13 @@ fn send(reporter: &Reporter, request: Request) -> Result<(), Failure> {
 }
 
 fn print_response(response: &Response) {
+    if let Some(note) = response
+        .status
+        .as_ref()
+        .and_then(|status| status.note.as_deref())
+    {
+        output::line(format!("note: {}", clean_line(note)));
+    }
     if let Some(queue) = &response.queue {
         if queue.is_empty() {
             output::line("Queue is empty");
@@ -1649,6 +1985,81 @@ fn describe(track: &Track) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_spotify_collections_into_lazy_tracks() {
+        let collection = spotify::Collection {
+            kind: spotify::Kind::Album,
+            name: "Divide".to_string(),
+            tracks: vec![
+                spotify::Track {
+                    title: "Eraser".to_string(),
+                    artist: "Ed Sheeran".to_string(),
+                    duration_ms: 227_426,
+                    url: "https://open.spotify.com/track/7qiZfU4dY1lWllzX7mPBI3".to_string(),
+                    playable: true,
+                },
+                spotify::Track {
+                    title: "Unavailable".to_string(),
+                    artist: "Ed Sheeran".to_string(),
+                    duration_ms: 1000,
+                    url: "https://open.spotify.com/track/7qiZfU4dY1lWllzX7mPBI4".to_string(),
+                    playable: false,
+                },
+            ],
+        };
+        let config = Config::default();
+        let tracks = spotify_tracks(&config, &collection, None, Source::Auto);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].source, "spotify");
+        assert_eq!(tracks[0].album, "Divide");
+        assert_eq!(tracks[0].query.as_deref(), Some("Ed Sheeran Eraser"));
+        assert!(tracks[0].path.is_empty());
+        assert_eq!(
+            tracks[0].url.as_deref(),
+            Some("https://open.spotify.com/track/7qiZfU4dY1lWllzX7mPBI3")
+        );
+    }
+
+    #[test]
+    fn spotify_tracks_prefer_a_confident_local_copy() {
+        let collection = spotify::Collection {
+            kind: spotify::Kind::Playlist,
+            name: "Mix".to_string(),
+            tracks: vec![spotify::Track {
+                title: "So What".to_string(),
+                artist: "Miles Davis".to_string(),
+                duration_ms: 545_000,
+                url: "https://open.spotify.com/track/7qiZfU4dY1lWllzX7mPBI3".to_string(),
+                playable: true,
+            }],
+        };
+        let local = vec![Track {
+            path: "/music/miles.mp3".to_string(),
+            title: "So What".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            duration_ms: 545_000,
+            size: 1,
+            mtime: 1,
+        }];
+        let config = Config::default();
+        let tracks = spotify_tracks(&config, &collection, Some(&local), Source::Auto);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].source, "local");
+        assert_eq!(tracks[0].path, "/music/miles.mp3");
+        assert!(tracks[0].query.is_none());
+    }
+
+    #[test]
+    fn builds_search_text_from_artist_and_title() {
+        assert_eq!(
+            search_text("Ed Sheeran", "Shape of You"),
+            "Ed Sheeran Shape of You"
+        );
+        assert_eq!(search_text("", "Shape of You"), "Shape of You");
+        assert_eq!(search_text("Ed Sheeran", ""), "Ed Sheeran");
+    }
 
     #[test]
     fn validates_volume_without_accepting_nan() {

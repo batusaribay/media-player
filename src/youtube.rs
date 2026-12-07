@@ -52,6 +52,27 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<Remote>> {
         .collect())
 }
 
+/// Pick the result whose length is closest to a known duration, falling back to
+/// the first result when nothing is within five seconds.
+pub fn best_match(results: Vec<Remote>, duration_ms: u64) -> Option<Remote> {
+    const TOLERANCE_MS: u64 = 5_000;
+    let fallback = results.first().cloned();
+    if duration_ms == 0 {
+        return fallback;
+    }
+    let mut best: Option<(u64, Remote)> = None;
+    for remote in results {
+        if remote.duration_ms == 0 {
+            continue;
+        }
+        let delta = remote.duration_ms.abs_diff(duration_ms);
+        if delta <= TOLERANCE_MS && best.as_ref().is_none_or(|(current, _)| delta < *current) {
+            best = Some((delta, remote));
+        }
+    }
+    best.map(|(_, remote)| remote).or(fallback)
+}
+
 /// Metadata for one video URL, without searching for the URL text.
 pub fn info(url: &str) -> Result<Remote> {
     let output = Command::new("yt-dlp")
@@ -523,6 +544,24 @@ mod tests {
             duration_ms: 0,
             url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
         }
+    }
+
+    #[test]
+    fn picks_the_closest_duration_but_falls_back_to_the_first() {
+        let mut long = remote("Long", "Artist");
+        long.duration_ms = 300_000;
+        let mut close = remote("Close", "Artist");
+        close.duration_ms = 203_000;
+        let mut wrong = remote("Wrong", "Artist");
+        wrong.duration_ms = 60_000;
+
+        let picked = best_match(vec![long.clone(), close.clone(), wrong.clone()], 200_000).unwrap();
+        assert_eq!(picked.title, "Close");
+        let picked = best_match(vec![long.clone(), wrong.clone()], 200_000).unwrap();
+        assert_eq!(picked.title, "Long");
+        let picked = best_match(vec![long.clone()], 0).unwrap();
+        assert_eq!(picked.title, "Long");
+        assert!(best_match(Vec::new(), 200_000).is_none());
     }
 
     #[test]

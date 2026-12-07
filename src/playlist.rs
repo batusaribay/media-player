@@ -173,13 +173,17 @@ pub fn remove_entry(name: &str, index: usize) -> Result<Entry> {
 }
 
 pub fn add_entry(name: &str, entry: Entry) -> Result<PathBuf> {
+    add_entries(name, &[entry])
+}
+
+pub fn add_entries(name: &str, added: &[Entry]) -> Result<PathBuf> {
     let path = path_for(name)?;
     let mut entries = if path.is_file() {
         read(&path)?
     } else {
         Vec::new()
     };
-    entries.push(entry);
+    entries.extend_from_slice(added);
     write(&path, &entries)?;
     Ok(path)
 }

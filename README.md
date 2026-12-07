@@ -42,9 +42,24 @@ local match first and otherwise leads with YouTube, so a loose local file cannot
 hide live streams. There is no autoplay or recommendation engine.
 
 Playlists are m3u files under `~/.config/media-player/playlists`. They import
-and export with mpv and VLC; local entries store paths and YouTube entries
-store URLs, which are downloaded when the playlist plays. `playlist save`
-writes the current queue, and `playlist play --shuffle` loads one shuffled.
+and export with mpv and VLC; local entries store paths, while YouTube and
+Spotify entries store URLs, which are downloaded when the playlist plays.
+`playlist save` writes the current queue, and `playlist play --shuffle` loads
+one shuffled.
+
+Spotify links are a way to name music, not a Spotify client: Spotify audio is
+DRM protected, so the player reads the link's metadata with `curl` from
+Spotify's public embed page and then plays it like any other query. A confident
+local copy wins, otherwise the daemon matches a YouTube result by artist, title,
+and duration.
+Album, playlist, and artist links expand to their tracks, which is the full
+album, the tracks Spotify exposes for a playlist, and the top tracks for an
+artist. Those tracks are resolved when their turn comes, so a long list starts
+after the first download while the next track downloads during the current one.
+`search <link>` lists what a link contains without playing it, `--duration`
+sums the list, and `playlist add <link>` stores the tracks for later. With
+`--source local` the link is still read over the network, but only a local copy
+can play.
 
 `play --video` resolves a URL, a local video path, a name in the video index, or
 the best YouTube match and runs mpv with a private watch-later directory, so
@@ -123,6 +138,12 @@ media-player playlist save chill
 media-player playlist play chill --shuffle
 media-player playlist list
 media-player playlist import ~/Music/lists/roadtrip.m3u
+media-player play https://open.spotify.com/track/...
+media-player play https://open.spotify.com/album/...
+media-player queue add https://open.spotify.com/playlist/...
+media-player search https://open.spotify.com/artist/...
+media-player playlist add roadtrip https://open.spotify.com/playlist/...
+media-player --duration https://open.spotify.com/playlist/...
 media-player loop queue
 media-player status
 media-player seek 1:20
@@ -160,9 +181,9 @@ url = "https://www.youtube.com/watch?v=jfKfPfyJRdk"
 
 ## Installation
 
-**Requirements:** Rust 1.88+, `git`, `yt-dlp`, `ffmpeg`, mpv for `play --video`
-and `radio`, and on Linux a working ALSA installation. `yt-dlp` is required for
-YouTube, not for local playback.
+**Requirements:** Rust 1.88+, `git`, `yt-dlp`, `ffmpeg`, and `curl` for Spotify
+links, mpv for `play --video` and `radio`, and on Linux a working ALSA
+installation. `yt-dlp` is required for YouTube, not for local playback.
 
 ```bash
 cargo install --git https://github.com/batusaribay/media-player.git --locked

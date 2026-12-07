@@ -11,28 +11,49 @@ const STOPWORDS: [&str; 12] = [
     "the", "a", "an", "in", "of", "on", "and", "to", "for", "with", "by", "at",
 ];
 
-pub fn rank(tracks: Vec<Track>, query: &str) -> Vec<Ranked> {
-    let query = fold(query);
-    if query.is_empty() {
-        return Vec::new();
+struct Query {
+    folded: String,
+    compact: String,
+    tokens: Vec<String>,
+}
+
+fn prepare(query: &str) -> Option<Query> {
+    let folded = fold(query);
+    if folded.is_empty() {
+        return None;
     }
-    let mut query_tokens: Vec<&str> = query.split(' ').filter(|token| !token.is_empty()).collect();
-    if query_tokens.len() > 1 {
-        let filtered: Vec<&str> = query_tokens
+    let mut tokens: Vec<String> = folded
+        .split(' ')
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tokens.len() > 1 {
+        let filtered: Vec<String> = tokens
             .iter()
-            .copied()
-            .filter(|token| !STOPWORDS.contains(token))
+            .filter(|token| !STOPWORDS.contains(&token.as_str()))
+            .cloned()
             .collect();
         if !filtered.is_empty() {
-            query_tokens = filtered;
+            tokens = filtered;
         }
     }
-    let query_compact: String = query.split(' ').collect();
+    let compact: String = folded.split(' ').collect();
+    Some(Query {
+        folded,
+        compact,
+        tokens,
+    })
+}
+
+pub fn rank(tracks: Vec<Track>, query: &str) -> Vec<Ranked> {
+    let Some(query) = prepare(query) else {
+        return Vec::new();
+    };
 
     let mut ranked: Vec<Ranked> = tracks
         .into_iter()
         .filter_map(|track| {
-            let score = score(&query, &query_compact, &query_tokens, &track);
+            let score = score(&query, &track);
             (score > 0.0).then_some(Ranked { score, track })
         })
         .collect();
@@ -47,7 +68,20 @@ pub fn rank(tracks: Vec<Track>, query: &str) -> Vec<Ranked> {
     ranked
 }
 
-fn score(query: &str, query_compact: &str, query_tokens: &[&str], track: &Track) -> f32 {
+/// Best local match for a query without cloning the whole library.
+pub fn best<'a>(tracks: &'a [Track], query: &str) -> Option<(f32, &'a Track)> {
+    let query = prepare(query)?;
+    let mut best: Option<(f32, &Track)> = None;
+    for track in tracks {
+        let score = score(&query, track);
+        if score > 0.0 && best.is_none_or(|(current, _)| score > current) {
+            best = Some((score, track));
+        }
+    }
+    best
+}
+
+fn score(query: &Query, track: &Track) -> f32 {
     let title = fold(&track.title);
     let artist = fold(&track.artist);
     let album = fold(&track.album);
@@ -59,28 +93,29 @@ fn score(query: &str, query_compact: &str, query_tokens: &[&str], track: &Track)
     }
 
     let mut total = 0.0;
-    for token in query_tokens {
+    for token in &query.tokens {
         let mut best = 0.0f32;
         for candidate in &haystack {
             best = best.max(token_score(token, candidate));
         }
         total += best;
     }
-    let mut score = total / query_tokens.len() as f32;
+    let mut score = total / query.tokens.len() as f32;
 
     let title_compact: String = title.split(' ').collect();
     let title_tokens: Vec<&str> = title.split(' ').filter(|token| !token.is_empty()).collect();
 
-    if title == query {
+    if title == query.folded {
         score += 0.5;
-    } else if title.starts_with(query) || title_compact == query_compact {
+    } else if title.starts_with(&query.folded) || title_compact == query.compact {
         score += 0.3;
-    } else if !query_compact.is_empty() && title_compact.contains(query_compact) {
+    } else if !query.compact.is_empty() && title_compact.contains(&query.compact) {
         score += 0.2;
-    } else if query_tokens
-        .iter()
-        .all(|token| title_tokens.iter().any(|title| title.starts_with(token)))
-    {
+    } else if query.tokens.iter().all(|token| {
+        title_tokens
+            .iter()
+            .any(|title| title.starts_with(token.as_str()))
+    }) {
         score += 0.1;
     }
 
@@ -222,6 +257,16 @@ mod tests {
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].track.title, "Bohemian Rhapsody");
         assert!(ranked[0].score > 0.5);
+    }
+
+    #[test]
+    fn best_matches_without_taking_ownership() {
+        let library = tracks();
+        let (score, track) = best(&library, "bohemian rhapsody").unwrap();
+        assert!(score > 0.5);
+        assert_eq!(track.title, "Bohemian Rhapsody");
+        assert!(best(&library, "zzzz qqqq").is_none());
+        assert!(best(&library, "").is_none());
     }
 
     #[test]
