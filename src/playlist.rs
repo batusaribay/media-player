@@ -67,7 +67,7 @@ pub fn read(path: &Path) -> Result<Vec<Entry>> {
             let (duration, label) = rest.split_once(',').unwrap_or((rest, ""));
             let seconds = duration.trim().parse::<i64>().unwrap_or(-1);
             let duration_ms = if seconds >= 0 {
-                u64::try_from(seconds).unwrap_or(0) * 1000
+                u64::try_from(seconds).unwrap_or(0).saturating_mul(1000)
             } else {
                 0
             };
@@ -140,7 +140,15 @@ pub fn write(path: &Path, entries: &[Entry]) -> Result<()> {
 }
 
 pub fn import(source: &Path) -> Result<PathBuf> {
-    let entries = read(source)?;
+    let mut entries = read(source)?;
+    let base = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let base = std::path::absolute(base).unwrap_or_else(|_| base.to_path_buf());
+    // Relative m3u entries are relative to the file they came from, so they
+    // must become absolute before the copy lives somewhere else.
+    rebase(&mut entries, &base);
     let name = source
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -148,6 +156,20 @@ pub fn import(source: &Path) -> Result<PathBuf> {
     let target = path_for(name)?;
     write(&target, &entries)?;
     Ok(target)
+}
+
+fn rebase(entries: &mut [Entry], base: &Path) {
+    for entry in entries {
+        let location = entry.location.trim();
+        if location.is_empty()
+            || location.contains("://")
+            || location.starts_with("spotify:")
+            || !Path::new(location).is_relative()
+        {
+            continue;
+        }
+        entry.location = base.join(location).to_string_lossy().into_owned();
+    }
 }
 
 pub fn export(name: &str, target: &Path) -> Result<()> {
@@ -240,6 +262,50 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].title, "one");
         assert_eq!(entries[1].location, "/music/two.mp3");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn import_rebases_relative_entries_and_keeps_urls() {
+        let mut entries = vec![
+            Entry {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                duration_ms: 0,
+                location: "Album/song.mp3".to_string(),
+            },
+            Entry {
+                title: "Live".to_string(),
+                artist: String::new(),
+                duration_ms: 0,
+                location: "https://example.com/live".to_string(),
+            },
+            Entry {
+                title: "Local".to_string(),
+                artist: String::new(),
+                duration_ms: 0,
+                location: "/music/local.mp3".to_string(),
+            },
+        ];
+        rebase(&mut entries, Path::new("/lists"));
+        assert_eq!(entries[0].location, "/lists/Album/song.mp3");
+        assert_eq!(entries[1].location, "https://example.com/live");
+        assert_eq!(entries[2].location, "/music/local.mp3");
+    }
+
+    #[test]
+    fn huge_extinf_durations_saturate_instead_of_overflowing() {
+        let path = std::env::temp_dir().join(format!(
+            "media-player-huge-{}-{}.m3u",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, "#EXTINF:9223372036854775807,Huge\n/music/a.mp3\n").unwrap();
+        let entries = read(&path).unwrap();
+        assert_eq!(entries[0].duration_ms, u64::MAX);
         fs::remove_file(path).unwrap();
     }
 

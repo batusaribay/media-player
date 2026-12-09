@@ -256,7 +256,7 @@ pub fn save_video(remote: &Remote, dir: &Path, quality: Option<u32>) -> Result<S
         }
     }
 
-    let template = dir.join(format!("{name}.%(ext)s"));
+    let template = dir.join(format!("{}.%(ext)s", escape_template(&name)));
     let output = Command::new("yt-dlp")
         .args([
             "-f",
@@ -293,6 +293,13 @@ pub fn save_video(remote: &Remote, dir: &Path, quality: Option<u32>) -> Result<S
         }
     }
     bail!("yt-dlp finished but no video file was created")
+}
+
+/// yt-dlp treats `%` in an output template as the start of a placeholder, so a
+/// title such as `100% (live)` must be escaped or the file lands under a
+/// different name than the one the caller looks for.
+fn escape_template(name: &str) -> String {
+    name.replace('%', "%%")
 }
 
 fn install(source: &Path, target: &Path) -> Result<bool> {
@@ -577,6 +584,13 @@ mod tests {
         assert_eq!(duration_ms("NaN"), None);
         assert_eq!(duration_ms("inf"), None);
         assert_eq!(duration_ms("-1"), None);
+    }
+
+    #[test]
+    fn output_templates_escape_user_percents() {
+        assert_eq!(escape_template("100% (live)"), "100%% (live)");
+        assert_eq!(escape_template("100%%"), "100%%%%");
+        assert_eq!(escape_template("%(title)s"), "%%(title)s");
     }
 
     #[test]

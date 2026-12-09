@@ -3,9 +3,10 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,9 @@ use crate::media::{self, Action};
 use crate::player::Playback;
 use crate::youtube;
 
-const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+// A Spotify playlist can carry thousands of tracks in one play_queue request.
+const MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+static STOP: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
@@ -51,7 +54,7 @@ impl LoopMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Request {
     #[serde(default)]
     pub token: String,
@@ -813,11 +816,15 @@ fn could_not_play_note(skipped: &[String]) -> String {
 }
 
 pub fn run() -> Result<()> {
+    STOP.store(false, Ordering::SeqCst);
+    if let Err(error) = ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst)) {
+        eprintln!("media-player daemon: cannot handle Ctrl-C: {error}");
+    }
     let config = config::Config::load()?;
     let state_path = state_path();
 
     if let Some(state) = read_state()
-        && can_connect(state.port)
+        && responds(state.port, &state.token)
     {
         bail!("daemon already running on 127.0.0.1:{}", state.port);
     }
@@ -854,6 +861,9 @@ pub fn run() -> Result<()> {
     let mut last_save = Instant::now();
 
     loop {
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if serve(&mut daemon, stream) {
@@ -955,22 +965,63 @@ fn write_response(stream: &mut TcpStream, response: &Response) {
 
 pub fn request(mut request: Request) -> Result<Response> {
     let mut last_error = None;
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let (port, token) = ensure_daemon()?;
-        request.token = token;
+        request.token = token.clone();
         match exchange(port, &request) {
             Ok(response) => return Ok(response),
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                // A stale state file can point at a port that now belongs to
+                // another program. A timeout is different: the daemon may just
+                // be busy downloading, so keep its state.
+                if attempt == 0 && !timed_out(&error) && !responds(port, &token) {
+                    discard_state(port, &token);
+                }
+                last_error = Some(error);
+            }
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow!("daemon did not respond")))
 }
 
+fn timed_out(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock))
+}
+
+/// Whether the daemon named by a state file answers a status request. A
+/// timeout counts as alive so a busy daemon is not replaced by a second one.
+fn responds(port: u16, token: &str) -> bool {
+    let request = Request {
+        token: token.to_string(),
+        command: "status".to_string(),
+        ..Request::default()
+    };
+    match exchange_with_timeout(port, &request, Duration::from_secs(2)) {
+        Ok(response) => response.ok,
+        Err(error) => timed_out(&error),
+    }
+}
+
+fn discard_state(port: u16, token: &str) {
+    if let Some(state) = read_state()
+        && state.port == port
+        && state.token == token
+    {
+        let _ = fs::remove_file(state_path());
+    }
+}
+
 fn exchange(port: u16, request: &Request) -> Result<Response> {
+    exchange_with_timeout(port, request, Duration::from_secs(60))
+}
+
+fn exchange_with_timeout(port: u16, request: &Request, timeout: Duration) -> Result<Response> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .context("cannot reach daemon")?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let text = serde_json::to_string(request)?;
@@ -1183,11 +1234,7 @@ fn write_state(path: &Path, state: &StateFile) -> Result<()> {
 }
 
 fn new_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    format!("{nanos:x}{:x}", std::process::id())
+    format!("{:016x}{:016x}", fastrand::u64(..), fastrand::u64(..))
 }
 
 #[cfg(test)]
@@ -1250,6 +1297,57 @@ mod tests {
         assert_eq!(LoopMode::Off.label(), "off");
         assert_eq!(LoopMode::Track.label(), "track");
         assert_eq!(LoopMode::Queue.label(), "queue");
+    }
+
+    #[test]
+    fn tokens_are_random_and_hex() {
+        let first = new_token();
+        let second = new_token();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn request_cap_accepts_a_large_playlist() {
+        let request = Request {
+            token: "token".to_string(),
+            command: "play_queue".to_string(),
+            tracks: Some(vec![track("song"); 2_000]),
+            ..Request::default()
+        };
+        let bytes = serde_json::to_string(&request).unwrap();
+        assert!(
+            (bytes.len() as u64) < MAX_REQUEST_BYTES,
+            "{} bytes",
+            bytes.len()
+        );
+    }
+
+    fn respond_once(reply: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+            let _ = stream.write_all(reply);
+            let _ = stream.flush();
+        });
+        port
+    }
+
+    #[test]
+    fn validates_the_state_file_against_a_live_daemon() {
+        assert!(responds(respond_once(b"{\"ok\":true}\n"), "token"));
+        assert!(!responds(
+            respond_once(b"{\"ok\":false,\"error\":\"unauthorized\"}\n"),
+            "token"
+        ));
+        assert!(!responds(respond_once(b"not json\n"), "token"));
+        assert!(!responds(respond_once(b""), "token"));
     }
 
     fn track(title: &str) -> Track {

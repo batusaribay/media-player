@@ -24,10 +24,11 @@ yt-dlp, capped at 1080p unless `--quality` is given.
 Audio goes to a loopback daemon over a small JSON protocol. The daemon owns
 rodio playback, the queue, loop mode, and volume, so the command exits and the
 music continues; `next`, `pause`, `queue add`, and `loop` operate on it. It
-starts on first use and exits with `quit`. The queue, current track, and
-position are saved to `~/.cache/media-player/queue.json`, so a restart resumes
-the session. `queue shuffle` randomizes the tracks after the current one. The
-daemon listens only on loopback and requires the token in
+starts on first use and exits with `quit`; `daemon` runs it in the foreground,
+where Ctrl-C stops it cleanly and removes its state file. The queue, current
+track, and position are saved to `~/.cache/media-player/queue.json`, so a
+restart resumes the session. `queue shuffle` randomizes the tracks after the
+current one. The daemon listens only on loopback and requires the token in
 `~/.cache/media-player/daemon.json`.
 
 While audio plays, the daemon publishes a media session: MPRIS on Linux, SMTC
@@ -99,10 +100,14 @@ Commands:
   daemon    Run the daemon in the foreground
   scan      Rebuild the local index
   config    Print the resolved config
+  help      Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [QUERY]  Song name or search query
 
 Options:
       --json             Emit JSON to stdout
-      --source <SOURCE>  Where to look for the song [default: auto]
+      --source <SOURCE>  Where to look for the song [default: auto] [possible values: auto, local, youtube]
       --limit <LIMIT>    Maximum number of results (default: 10)
       --volume <VOLUME>  Playback volume from 0.0 to 1.0
       --no-cache         Bypass the index cache for this run
@@ -155,7 +160,8 @@ media-player quit
 
 ## Config
 
-**Path:** `~/.config/media-player/config.toml`
+**Path:** `~/.config/media-player/config.toml` (`%APPDATA%\media-player` on
+Windows)
 
 ```toml
 [library]
@@ -183,7 +189,9 @@ url = "https://www.youtube.com/watch?v=jfKfPfyJRdk"
 
 **Requirements:** Rust 1.88+, `git`, `yt-dlp`, `ffmpeg`, and `curl` for Spotify
 links, mpv for `play --video` and `radio`, and on Linux a working ALSA
-installation. `yt-dlp` is required for YouTube, not for local playback.
+installation with its development headers (`libasound2-dev` and `pkg-config`
+on Debian and Ubuntu). `yt-dlp` is required for YouTube, not for local
+playback.
 
 ```bash
 cargo install --git https://github.com/batusaribay/media-player.git --locked

@@ -30,7 +30,7 @@ const EXIT_USAGE: u8 = 2;
 #[command(
     name = "media-player",
     version,
-    about = "A Rust CLI to play audio and video from local files, YouTube, or Spotify links",
+    about = "A Rust CLI to play audio, video, and radio from local files or the web",
     styles = clap::builder::Styles::plain(),
 )]
 struct Cli {
@@ -311,6 +311,19 @@ fn run(cli: Cli) -> Result<(), Failure> {
             .map_err(|error| contextual(EXIT_USAGE, error.into()))?;
         output::line("");
         return Ok(());
+    }
+
+    // Silently ignoring --duration would be surprising on commands that play
+    // or download anyway.
+    if cli.duration
+        && !matches!(
+            cli.command.as_ref(),
+            None | Some(Command::Play { .. }) | Some(Command::Youtube { .. })
+        )
+    {
+        return Err(Failure::usage(
+            "--duration only applies to play, youtube, or a bare query",
+        ));
     }
 
     let reporter = Reporter::new(cli.json);
@@ -1027,7 +1040,7 @@ fn play_query(
                 output::line(format_duration(track.duration_ms));
             }
         } else {
-            let duration_ms: u64 = expanded.tracks.iter().map(|track| track.duration_ms).sum();
+            let duration_ms = total_duration(&expanded.tracks);
             reporter.emit(json!({
                 "event": "duration",
                 "source": "spotify",
@@ -1950,6 +1963,12 @@ fn print_response(response: &Response) {
     }
 }
 
+fn total_duration(tracks: &[QueueTrack]) -> u64 {
+    tracks
+        .iter()
+        .fold(0u64, |total, track| total.saturating_add(track.duration_ms))
+}
+
 fn describe_queue_track(track: &QueueTrack) -> String {
     let description = if track.artist.is_empty() {
         track.title.clone()
@@ -2236,6 +2255,24 @@ mod tests {
             cli.command,
             Some(Command::Radio { list: true, .. })
         ));
+    }
+
+    #[test]
+    fn total_duration_saturates() {
+        let mut first = QueueTrack {
+            title: "a".to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: u64::MAX,
+            path: String::new(),
+            source: "local".to_string(),
+            url: None,
+            query: None,
+        };
+        let second = first.clone();
+        assert_eq!(total_duration(&[first.clone(), second]), u64::MAX);
+        first.duration_ms = 1_500;
+        assert_eq!(total_duration(&[first]), 1_500);
     }
 
     #[test]

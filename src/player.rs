@@ -23,11 +23,12 @@ impl Playback {
     }
 
     pub fn play(&self, path: &Path) -> Result<()> {
-        self.player.stop();
+        // Open and decode first so a broken file cannot stop the current track.
         let file =
             File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
         let source = rodio::Decoder::try_from(file)
             .with_context(|| format!("failed to decode {}", path.display()))?;
+        self.player.stop();
         self.player.append(source);
         self.player.play();
         Ok(())

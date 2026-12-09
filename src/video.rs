@@ -47,8 +47,15 @@ pub fn mpv_args(url: &str, options: &WatchOptions) -> Vec<String> {
 }
 
 pub fn play(url: &str, options: &WatchOptions) -> Result<()> {
-    std::fs::create_dir_all(&options.watch_later)
-        .with_context(|| format!("failed to create {}", options.watch_later.display()))?;
+    if options.resume
+        && let Err(error) = std::fs::create_dir_all(&options.watch_later)
+    {
+        // A read-only cache should cost the resume position, not the video.
+        eprintln!(
+            "media-player: cannot store video positions in {}: {error}",
+            options.watch_later.display()
+        );
+    }
     let args = mpv_args(url, options);
     if options.terminal {
         run_mpv_terminal(&args, "watch video")
