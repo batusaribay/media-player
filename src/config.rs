@@ -206,6 +206,12 @@ pub fn cache_dir() -> PathBuf {
 }
 
 fn config_base() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("APPDATA")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
+    }
     if cfg!(target_os = "macos") {
         return home_dir().join(".config");
     }
@@ -213,6 +219,12 @@ fn config_base() -> PathBuf {
 }
 
 fn cache_base() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
+    }
     if cfg!(target_os = "macos") {
         return home_dir().join(".cache");
     }
