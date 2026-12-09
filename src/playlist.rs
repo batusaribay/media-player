@@ -267,6 +267,10 @@ mod tests {
 
     #[test]
     fn import_rebases_relative_entries_and_keeps_urls() {
+        #[cfg(windows)]
+        let absolute_local = r"C:\music\local.mp3";
+        #[cfg(not(windows))]
+        let absolute_local = "/music/local.mp3";
         let mut entries = vec![
             Entry {
                 title: "Song".to_string(),
@@ -284,13 +288,17 @@ mod tests {
                 title: "Local".to_string(),
                 artist: String::new(),
                 duration_ms: 0,
-                location: "/music/local.mp3".to_string(),
+                location: absolute_local.to_string(),
             },
         ];
-        rebase(&mut entries, Path::new("/lists"));
-        assert_eq!(entries[0].location, "/lists/Album/song.mp3");
+        let base = Path::new("/lists");
+        rebase(&mut entries, base);
+        assert_eq!(
+            entries[0].location,
+            base.join("Album/song.mp3").to_string_lossy()
+        );
         assert_eq!(entries[1].location, "https://example.com/live");
-        assert_eq!(entries[2].location, "/music/local.mp3");
+        assert_eq!(entries[2].location, absolute_local);
     }
 
     #[test]
